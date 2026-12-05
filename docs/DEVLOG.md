@@ -1,0 +1,113 @@
+# DEVLOG
+
+Journal append-only des décisions et des bugs non triviaux.
+
+## 2026-12-05 — Démarrage, recherche et choix d'architecture
+
+**Quoi.** Recherche sur l'état de l'art MI50 (llmx, reinstinct, furnace, Strata, AlwaysLearning, NInfer V100), analyse de Qwen4-35B-A3B (sorti le 2026-12-04) et choix d'architecture du moteur. Rapport : `docs/RESEARCH.md`.
+
+**Pourquoi.** L'objectif est la vitesse de décodage par requête. À 3 G paramètres actifs, les moteurs existants n'utilisent que 15-20 % de la bande passante HBM : le temps part dans les ~1500 lancements de kernels par token et dans les synchronisations. La stratégie vise donc d'abord le nombre de kernels et leur occupation, puis le tensor parallelism et le MTP.
+
+**Cheminement.**
+- Base demandée : llmx (C++). Réécriture de l'**hôte** en Rust ; les kernels restent en HIP C++ (Rust ne cible pas proprement amdgcn). reinstinct a fait le même choix.
+- Écarté : rocBLAS / bibliothèques ROCm (plus de kernels gfx906 dans ROCm 7), hipRTC (compilation au démarrage), kernels persistants à barrière de grille (échec mesuré par llmx).
+- Écarté pour Qwen4-35B : l'offload d'experts façon Strata (tout tient dans 64 Go) ; l'expert parallelism (charge déséquilibrée, résidu GR répliqué de toute façon).
+- Compilation des kernels sans ROCm : en-tête maison `kernels/include/gfx906.h` + clang Homebrew (cible AMDGPU incluse) → on vérifie registres et occupation sur le Mac.
+- Oracle de correction : petit Qwen4 aléatoire (toutes les briques, tailles jouets) créé avec `transformers` main, converti par le convertisseur llama.cpp, logits HF sauvegardés (`scripts/make_tiny_qwen4.py`).
+
+**Bugs & fix.**
+- Premier petit modèle : l'indexeur QSA avec 2 têtes donnait des scores ReLU nuls en égalité → top-k ambigu, logits HF différents entre prefill et pas-à-pas à partir du token 27. Fix : 8 têtes d'indexeur, les deux chemins HF sont alors identiques.
+- Le convertisseur llama.cpp exige des couches MTP pour Qwen4 : `--no-mtp` pour le petit modèle (HF n'implémente pas le MTP).
+
+## 2026-12-05 — Référence CPU validée, kernels gfx906, moteur GPU émulé
+
+**Quoi.**
+- Crates `opti-gguf`, `opti-quant` (16 formats, bit-exact avec gguf-py), `opti-tokenizer` (identique à HF sur 34 cas + 3000 chaînes aléatoires), `opti-hip` (runtime HIP par `dlopen`, RAII), `opti-kernels` (code object gfx906 compilé par le clang Homebrew + émulateur CPU des mêmes sources), `opti-model` (référence CPU Qwen4 et Qwen3.8-27B), `opti-engine` (repack, placement TP, runner par carte, moteur 1-2 cartes), `opti-cli` (`inspect`, `generate`).
+- Référence CPU Qwen4 : écart max 2e-4 avec HF sur 41 pas (petit modèle aléatoire). Sur le **vrai Qwen4-35B-A3B Q4_K_M**, elle répond correctement, et le MTP donne 2,82-2,95 tokens par passe sur du code.
+- 25 kernels gfx906 écrits et testés en émulation contre la référence. Aucun scratch ; au plus 84 VGPR.
+
+**Pourquoi.** Sans MI50 sous la main, chaque kernel doit être vérifié autrement. D'où le choix : la référence CPU est validée contre HF, puis chaque kernel est validé contre la référence en émulation, et enfin le pas complet du moteur en émulation.
+
+**Cheminement.**
+- Kernels sans en-têtes ROCm (`gfx906.h` maison) : la compilation marche sur Mac et ne dépend pas de la version de ROCm installée.
+- Émulateur à fibres : `__shared__`, barrières et opérations de wave fonctionnent. Deux GPU émulés peuvent tourner en parallèle, ce qui permet de tester le all-reduce à drapeaux.
+- Valeurs variables (position, tokens) dans un `StepInfo` en mémoire device, pour qu'un pas puisse être rejoué en `hipGraph`.
+- MTP : profondeur mesurée (voir RESEARCH §5.1). k=2 est le bon réglage ; 5 ou 7 serait plus lent à cause de l'union des experts en vérification.
+
+**Bugs & fix.**
+- Le convertisseur llama.cpp réordonne les têtes V du GDN (ordre « tiled ») : la tête v `j` lit la tête k `j % Hk`. La référence suit l'ordre GGUF, ce qui donne le bon résultat du premier coup contre HF.
+- Les kernels MoE ne lisent que du W8/W4 : le moteur requantifie les experts en flottant (le petit modèle f32 faisait planter l'émulateur).
+- Anneau de conv du GDN : `K−1+MAX_T` emplacements. Sinon, avec T>1, deux blocs qui partagent une tête k s'écrasent mutuellement l'historique.
+
+## 2026-12-05 — Moteur complet en émulation : TP 2 cartes, MTP, retour arrière
+
+**Quoi.** `opti-engine` fait maintenant tourner un pas Qwen4 complet, sur 1 ou 2 GPU :
+- PLE avec les lignes de la table lues côté hôte, Gated Residual, GDN, QSA, MoE et tête de sortie ;
+- sommes entre cartes par drapeaux ;
+- tête MTP, vérification spéculative avec instantanés GDN et retour arrière ;
+- graphes HIP rejoués, échantillonnage sur les meilleurs candidats calculés sur le GPU.
+
+Tests émulés contre la référence CPU (`crates/engine/tests/qwen4_emulated.rs`) : 1 carte ~2 % d'écart RMS relatif, ce qui correspond au bruit de quantification A8/W8. 2 cartes : ~1 %. La tête MTP colle aussi. Le spéculatif donne exactement la même sortie que le décodage simple.
+
+**Pourquoi.** C'est le chemin complet qu'on lancera sur les MI50. L'émulation valide la logique (indices, états, ordre des kernels, échanges entre cartes) ; il ne restera à mesurer que la vitesse et le comportement mémoire réel.
+
+**Cheminement.**
+- Le modèle de test a un vocabulaire réduit à 4096 (`scripts/shrink_vocab.py`) : en émulation, la tête de 248K lignes prenait plusieurs minutes par pas.
+- Une variante `tp` du petit modèle (têtes v de 32, experts de 64) se découpe proprement en 2 : sinon les tranches de colonnes ne sont pas alignées sur 32.
+- Les experts sont toujours requantifiés en W8/W4 : les kernels MoE ne lisent que des entiers.
+
+**Bugs & fix.**
+- **Anneau PLE trop court** : 10 lignes, indexées par position. Une étape de vérification rejetée réécrivait la ligne que lit le token suivant (position p−9 et p+1 tombent sur le même emplacement) ; après retour arrière, l'écart montait à 12-26 %. Fix : `(noyau−1)·dilatation + MAX_T` = 17 lignes, la même règle que l'anneau de conv du GDN.
+- **Somme entre cartes au premier pas** : l'epoch vaut `seq·stride + offset` et un appel attend `drapeau ≥ epoch`. Avec `seq = 0` et des drapeaux à 0, le premier appel n'attendait pas le pair et lisait des données périmées (écart de 30-60 %). Fix : `seq` démarre à 1.
+
+## 2026-12-05 — Prefill par pas de 64, moteur commun Qwen4 / Qwen3.8-27B, brouillon réduit
+
+**Quoi.**
+- Kernels : pas de 1 à 64 tokens (`MAX_T` 8 → 64), nouveau `opti_gemm` (tuile 64 lignes × 64 tokens, `sdot4`, 76 VGPR sans spill) ; le GEMV reste le chemin du décodage (≤ 8 tokens). Instantanés GDN limités aux 8 premiers tokens (`MAX_SNAPSHOTS`).
+- Moteur : `opti_engine::qwen4` devient `hybrid` + `arch::ArchDims`. Le même moteur charge `qwen4exp` (Qwen4-35B-A3B) et `qwen35` (Qwen3.8-27B dense) : lecture du bloc `Gated`/`Norm`, indexeur QSA optionnel, FFN `Moe`/`Dense`. La FFN dense passe par les kernels d'experts comme un expert partagé seul. La tête MTP marche pour les deux familles.
+- `shard.rs` découpé : `blocks.rs` (séquences de kernels), `exchange.rs` (somme entre cartes). `project()` choisit GEMV, GEMM ou paquets de 8 tokens (matrices F16/F32).
+- Mesuré sur le vrai Qwen4-35B-A3B (CPU) : brouillon MTP limité aux 32K premiers ids → 2,59 tokens/passe au lieu de 2,74, pour une tête 7,6× plus légère.
+- Vrai Qwen3.8-27B Q4_K_M sur la référence CPU : « The capital of France is Paris. », MTP Q4_0 k=2 → 3 tokens/passe (6/6). Très lent sur le Mac (18 Gio de poids pour 24 Go de RAM : 0,01 tok/s), mais juste.
+
+**Pourquoi.** Le prefill était à 8 tokens par pas avec les kernels de décodage ; les GEMM en tuiles sont la base de tout prefill rapide sur gfx906. Qwen3.8-27B partage 90 % des briques de Qwen4 (GDN, attention à porte, mêmes tenseurs GGUF) : un moteur commun évite de dupliquer 1500 lignes.
+
+**Cheminement.**
+- GEMV qui boucle au-delà de 8 tokens : essayé par l'agent kernels, 41-121 VGPR au lieu de 36 → gardé tel quel, GEMM à part.
+- Moteur `qwen35` séparé : écarté (duplication). Les différences tiennent dans 3 enums.
+- Le MTP de Qwen3.5 lit la ligne finale **normée** du tronc (pas le résidu brut comme Qwen4) : tampon `normed` dédié, sinon l'appel MTP écrase `x` avant que `mtp_observe` ne le relise.
+
+**Bugs & fix.**
+- Écart de 5 % entre le moteur émulé et la référence CPU sur le petit Qwen3.5 : ce n'est pas un bug. La référence CPU bouge déjà de 3-12 % (Qwen3.5) et jusqu'à 24 % (Qwen4) entre poids f32 et Q8_0 : ces modèles aléatoires amplifient le bruit int8. Ajout d'un test plus strict, moteur contre lui-même : pas de 30 tokens contre 30 pas de 1 → 1e-7 ; retour arrière → 0,0.
+- Petit Qwen4 en Q8_0 : un pas de 24 tokens colle au décodage token par token jusqu'au token 12 (1e-7), puis saute à 6 % au token 13 et reste à ~1 %. Ce n'est pas un bug d'indexation, deux vérifications le montrent. (1) Avec un autre découpage ([4,20,16]), le saut tombe sur le même token absolu, pas sur la même place dans la tuile. (2) Avec des pas ≤ 8 (GEMV seul), l'égalité est bit à bit ; en f32 (sans GEMM), tous les chemins T>8 restent sous 2e-3 sur 40 tokens. Cause probable, non vérifiée directement : le GEMM somme les blocs dans un autre ordre, et cet écart de 1e-7 suffit à changer un choix discret (expert du MoE) au token 13. Le test strict de Qwen4 utilise donc le fixture f32 ; le GEMM est vérifié à 1e-7 sur le Qwen3.5 dense.
+
+## 2026-12-05 — Looped-Qwen4 (profondeur récurrente) dans la référence CPU
+
+**Quoi.** `opti generate --loop DIR` charge l'adaptateur Looped-Qwen4-35B-A3B (export `mlx/default_t{2,3}`) : le cœur `L12..27` tourne T fois, avec un état GDN et un cache KV par passe. Fichiers : `opti-model::safetensors` (lecteur minimal), `qwen4/loop_adapter.rs` (ponts), `qwen4/looped.rs` (modèle bouclé ; la tête MTP de base sert de brouillon). `Qwen4Model::run_layers` factorise le pas.
+
+**Pourquoi.** Gain annoncé de +18 points sur LiveCodeBench sans toucher aux poids. Il fallait savoir combien ça coûte sur nos cartes et si le MTP reste utilisable.
+
+**Cheminement.**
+- Référence de la maths : le plugin vLLM (`layers.py`), qui a produit les scores publiés. `scripts/make_loop_fixture.py` lance ses modules torch sur le checkpoint canonique ; le Rust qui lit l'export MLX donne les mêmes valeurs à 1e-6. Ça valide aussi le pliage des portes par passe (`p_idx = p−1`, `rem_idx = T−1−p`).
+- Test d'invariant : avec les portes fermées, chaque passe recalcule le cœur sur l'ancre avec sa propre mémoire, donc on retrouve exactement le modèle de base.
+- Mesuré sur le vrai modèle : avec MTP k=3, 2,67 (T=3) et 2,74 (T=2) tokens par passe, contre 2,74 sans boucle. La tête MTP d'origine suffit.
+
+**Bugs & fix.** Le checkpoint canonique range les tenseurs par flux en `[4, 2048]`, alors que les modules vLLM attendent `[8192]` : il faut les aplatir dans le script de référence.
+
+## 2026-12-05 — Boucle sur GPU, versions « abliterated », contexte 1M
+
+**Quoi.**
+- Looped-Qwen4 dans le moteur GPU (`hybrid/recurrence.rs`, kernel `opti_loop_mix`) : une mémoire par passe, des ponts de rang 128 en f16 dans le GEMV. Ça marche sur 2 cartes, avec le MTP, le retour arrière et le prefill. `HybridEngine::reset()` repart à zéro sans recharger.
+- `opti score` (NLL d'un texte, `tests/score/`), `--patch` (remplacer des tenseurs par nom), `scripts/fetch_gguf_tensors.py` (télécharger ou comparer quelques tenseurs d'un GGUF distant).
+- Contexte 1M : clés brutes de l'indexeur QSA en anneau (`ratio − 1 + MAX_T` lignes au lieu de N : −5 Gio par carte à 1M), mémoire réservée affichée au chargement, `opti needle` (3 aiguilles à 10/50/90 % + un calcul, avec mesure de vitesse).
+
+**Pourquoi.** Armand voulait savoir si la boucle améliore vraiment le modèle sur nos cartes, si la version OBLITERATED est meilleure à vitesse égale, et si le contexte d'1M tokens tient sans dégradation.
+
+**Cheminement.**
+- Q8_0 complet : seulement +8 % d'octets lus par token par rapport au Q4_K_M de ggml-org, qui garde déjà les parties denses en 8 bits. Il tient sur 2 cartes, mais le contexte maximal tombe à 512K.
+- OBLITERATED : plutôt que télécharger 55 Go, comparaison octet par octet du Q8_0 distant (requêtes HTTP partielles). Seules les projections de sortie des couches 6 à 39 et la tête changent, d'où le format « patch ».
+- Mesures NLL (RESEARCH §8 et §9) : la boucle aide un peu sur les maths, ne change rien sur le code ; l'OBLITERATED fait mieux sur le code, mais peut-être grâce au Q8_0 du patch (contrôle à mesurer).
+
+**Bugs & fix.**
+- Le test « moteur bouclé contre référence CPU » échouait (médiane 4,6 %, pic 26 %), avec des portes 10 fois plus ouvertes que les vraies : les 3 passes amplifient le bruit A8. Pour séparer bruit et bug, ajout de deux tests exacts : portes fermées = moteur sans boucle (0,0), et pas multiples = pas de 1 (4e-7). Le test contre le CPU garde une borne adaptée (médiane 8 %).
+- Le téléchargement par plages restait bloqué sans erreur sur une connexion figée : délai de 60 s et 5 essais.
+- Le 1er fichier d'un GGUF découpé de ggml-org fait 11 Mo, moins que le premier morceau lu : on accepte une réponse plus courte en fin de fichier, et l'architecture est lue dans la partie 1.

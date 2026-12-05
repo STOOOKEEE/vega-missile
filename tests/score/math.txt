@@ -1,0 +1,10 @@
+<|im_start|>user
+Find the number of positive integers n less than 1000 such that n^2 + 1 is divisible by 5.<|im_end|>
+<|im_start|>assistant
+<think>
+We need n^2 ≡ -1 ≡ 4 (mod 5). The squares modulo 5 are 0, 1, 4, 4, 1 for n ≡ 0, 1, 2, 3, 4. So n^2 ≡ 4 exactly when n ≡ 2 or n ≡ 3 (mod 5). Now count the integers from 1 to 999 in these two residue classes. Numbers congruent to 2 mod 5 are 2, 7, 12, ..., up to the largest value below 1000, which is 997 since 997 = 5·199 + 2. That gives 199 - 0 + 1 = 200 numbers. Numbers congruent to 3 mod 5 are 3, 8, ..., 998, since 998 = 5·199 + 3, also 200 numbers. Let me double check the count: from 1 to 995 there are 199 complete blocks of five consecutive integers, each containing exactly one number in each residue class, which gives 199 numbers per class. The remaining numbers 996, 997, 998, 999 have residues 1, 2, 3, 4, adding one more number to classes 2 and 3. So each class has 200 elements, and the total is 400.
+</think>
+
+Since n^2 + 1 ≡ 0 (mod 5) means n^2 ≡ 4 (mod 5), and the squares modulo 5 are 0, 1 and 4, the condition holds exactly when n ≡ 2 or n ≡ 3 (mod 5).
+
+Between 1 and 999 there are 199 complete blocks of five consecutive integers, contributing 199 numbers to each of the two classes, and the leftover numbers 996 to 999 add 997 and 998. Each class therefore contains 200 integers, so the answer is **400**.<|im_end|>

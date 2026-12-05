@@ -1,0 +1,25 @@
+<|im_start|>user
+Given an array of integers nums and an integer k, return the number of contiguous subarrays whose sum equals k. Write an efficient Python solution and explain it.<|im_end|>
+<|im_start|>assistant
+<think>
+A brute force solution checks every pair (i, j) and sums nums[i..j], which is O(n^2) even with running sums. We can do better with prefix sums. Let prefix[j] be the sum of the first j elements. The subarray nums[i..j-1] sums to k exactly when prefix[j] - prefix[i] = k, that is prefix[i] = prefix[j] - k. So while scanning the array, for each new prefix sum we need to know how many earlier prefix sums equal the current prefix minus k. A hash map from prefix sum to the number of times it has been seen gives this in O(1) per element. We must start the map with {0: 1} so that subarrays starting at index 0 are counted. Negative numbers are fine because we never rely on monotonic sums, unlike the sliding window approach, which only works for non-negative values. Edge cases: an empty array returns 0, and k = 0 counts runs of zeros correctly because each zero adds the previous count of the same prefix.
+</think>
+
+We use prefix sums and a hash map that counts how often each prefix sum has appeared.
+
+```python
+from collections import defaultdict
+
+def subarray_sum(nums: list[int], k: int) -> int:
+    counts = defaultdict(int)
+    counts[0] = 1
+    prefix = 0
+    total = 0
+    for x in nums:
+        prefix += x
+        total += counts[prefix - k]
+        counts[prefix] += 1
+    return total
+```
+
+For every position, `prefix - k` is the value an earlier prefix must have for the subarray between them to sum to `k`, and `counts` tells us how many such starting points exist. Each element is processed once, so the time complexity is O(n) and the extra space is O(n) for the map. The sliding window technique would fail here because the array may contain negative numbers.<|im_end|>

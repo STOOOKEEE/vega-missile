@@ -1,0 +1,368 @@
+//! Shared device structures and arguments of the generic kernels (mirrors
+//! `kernels/include/args/core.h`). Pointers are device pointers (host pointers in emulation).
+
+use super::{token_grid, Kernel, LaunchDims};
+
+/// Most tokens processed by one step (`OPTI_MAX_T`).
+pub const MAX_T: usize = 64;
+/// Most tokens of a step with GDN snapshots, i.e. of a speculative verification
+/// (`OPTI_MAX_SNAPSHOTS`).
+pub const MAX_SNAPSHOTS: usize = 8;
+/// Elements per quantization block (`OPTI_QBLOCK`).
+pub const QBLOCK: usize = 32;
+
+/// `Mat.format` values (`OPTI_W8` ...).
+pub const FORMAT_W8: i32 = 0;
+pub const FORMAT_W4: i32 = 1;
+pub const FORMAT_F16: i32 = 2;
+pub const FORMAT_F32: i32 = 3;
+
+/// Block size of `opti_gemv`, and output rows per block (one wave per row).
+pub const GEMV_BLOCK: u32 = 256;
+pub const GEMV_ROWS_PER_BLOCK: u32 = 4;
+/// Most tokens of an `opti_gemv` step (larger steps use `opti_gemm`).
+pub const GEMV_MAX_T: usize = 8;
+/// Block size and output tile (weight rows × tokens) of `opti_gemm`.
+pub const GEMM_BLOCK: u32 = 256;
+pub const GEMM_TILE_ROWS: usize = 64;
+pub const GEMM_TILE_TOKENS: usize = 64;
+/// Block size of the element-wise generic kernels (quantize, norm, embed, hc mix/inject).
+pub const ELEMENTWISE_BLOCK: u32 = 256;
+/// Block size and selection limits of `opti_argmax` / `opti_topk_logits`.
+pub const TOPK_BLOCK: u32 = 256;
+pub const TOPK_CHUNK: usize = 4096;
+pub const TOPK_MAX_PARTS: usize = 64;
+pub const TOPK_MAX_K: usize = 64;
+/// Limits of `opti_hc_up_mix`: `up.cols`, `hc`, and channels per block.
+pub const HC_MAX_RANK: usize = 384;
+pub const HC_MAX_STREAMS: usize = 4;
+pub const HC_CHANNELS: usize = 32;
+
+const ELEMENTWISE_BLOCK_DIMS: [u32; 3] = [ELEMENTWISE_BLOCK, 1, 1];
+
+fn blocks(n: i32, per_block: usize) -> u32 {
+    let n = usize::try_from(n).unwrap_or(0);
+    u32::try_from(n.div_ceil(per_block)).unwrap_or(u32::MAX)
+}
+
+/// Grid of the element-wise kernels: `n` values per token, one row of blocks per token.
+fn per_token_dims(n: i32, tokens: usize) -> LaunchDims {
+    ([blocks(n, ELEMENTWISE_BLOCK as usize), token_grid(tokens), 1], ELEMENTWISE_BLOCK_DIMS)
+}
+
+/// Grid of `opti_argmax` / `opti_topk_logits`.
+fn select_dims(vocab: i32, tokens: usize) -> LaunchDims {
+    ([blocks(vocab, TOPK_CHUNK), token_grid(tokens), 1], [TOPK_BLOCK, 1, 1])
+}
+
+/// Per-step values read by the kernels from device memory.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct StepInfo {
+    pub n_tokens: i32,
+    pub pos0: i32,
+    pub slot0: i32,
+    /// Monotonic step counter (cross-device flags).
+    pub seq: u32,
+    pub tokens: [i32; MAX_T],
+}
+
+impl Default for StepInfo {
+    fn default() -> Self {
+        Self { n_tokens: 0, pos0: 0, slot0: 0, seq: 0, tokens: [0; MAX_T] }
+    }
+}
+
+/// Row-major weight matrix in a device format (see docs/KERNELS.md).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Mat {
+    pub codes: *const u8,
+    /// f16 bits, `[rows][cols / 32]` (W8/W4).
+    pub scales: *const u16,
+    /// f16 bits, `[rows][cols / 32]` (W4).
+    pub mins: *const u16,
+    pub rows: i32,
+    pub cols: i32,
+    /// Row pitch: code bytes for W8, elements for W4/F16/F32.
+    pub stride: i32,
+    pub format: i32,
+}
+
+/// Quantized activations `[T][n]`: `q` int8, `d` and `s = d·Σq` per 32 values.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct A8 {
+    pub q: *mut i8,
+    pub d: *mut f32,
+    pub s: *mut f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QuantizeA8Args {
+    pub x: *const f32,
+    pub out: A8,
+    pub step: *const StepInfo,
+    pub n: i32,
+    pub pad: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GemvArgs {
+    pub w: Mat,
+    /// Input of W8/W4 matrices.
+    pub xq: A8,
+    /// Input of F16/F32 matrices.
+    pub xf: *const f32,
+    pub y: *mut f32,
+    pub step: *const StepInfo,
+    pub y_offset: i32,
+    pub y_stride: i32,
+    /// Non-zero: `y +=` instead of `y =`.
+    pub accumulate: i32,
+    pub pad: i32,
+}
+
+/// `opti_gemm`: [`GemvArgs`] for W8/W4 weights only (no `xf`), any `T ≤ MAX_T`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GemmArgs {
+    /// W8 or W4.
+    pub w: Mat,
+    pub xq: A8,
+    pub y: *mut f32,
+    pub step: *const StepInfo,
+    pub y_offset: i32,
+    pub y_stride: i32,
+    /// Non-zero: `y +=` instead of `y =`.
+    pub accumulate: i32,
+    pub pad: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GroupNormQuantArgs {
+    pub x: *const f32,
+    pub gain: *const f32,
+    pub xn: *mut f32,
+    pub xq: A8,
+    pub step: *const StepInfo,
+    pub groups: i32,
+    pub group_size: i32,
+    pub eps: f32,
+    pub pad: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EmbedArgs {
+    pub table: Mat,
+    pub r: *mut f32,
+    pub step: *const StepInfo,
+    pub hc: i32,
+    pub n_embd: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HcUpMixArgs {
+    pub lo: *const f32,
+    pub up: Mat,
+    pub xn: *const f32,
+    pub x: *mut f32,
+    pub xq: A8,
+    /// `[T][hc]`, may be null.
+    pub inject_out: *mut f32,
+    pub step: *const StepInfo,
+    pub lo_stride: i32,
+    pub hc: i32,
+    pub n_embd: i32,
+    pub pad: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HcInjectArgs {
+    pub r: *mut f32,
+    pub inject: *const f32,
+    pub y: *const f32,
+    pub step: *const StepInfo,
+    pub hc: i32,
+    pub n_embd: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ArgmaxArgs {
+    pub logits: *const f32,
+    pub ids: *mut i32,
+    /// Scratch `[T][parts][1]` (`MAX_T` rows for any step).
+    pub part_values: *mut f32,
+    pub part_ids: *mut i32,
+    /// `[MAX_T]`, zero-initialized once; every launch leaves them at zero.
+    pub counters: *mut u32,
+    pub step: *const StepInfo,
+    pub vocab: i32,
+    pub pad: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TopkArgs {
+    pub logits: *const f32,
+    pub values: *mut f32,
+    pub ids: *mut i32,
+    /// Scratch `[T][parts][k]` (`MAX_T` rows for any step).
+    pub part_values: *mut f32,
+    pub part_ids: *mut i32,
+    /// `[MAX_T]`, zero-initialized once; every launch leaves them at zero.
+    pub counters: *mut u32,
+    pub step: *const StepInfo,
+    pub vocab: i32,
+    pub k: i32,
+}
+
+impl Kernel for QuantizeA8Args {
+    const NAME: &'static str = "opti_quantize_a8";
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        per_token_dims(self.n, tokens)
+    }
+}
+
+impl Kernel for GemvArgs {
+    const NAME: &'static str = "opti_gemv";
+    fn launch_dims(&self) -> LaunchDims {
+        ([blocks(self.w.rows, GEMV_ROWS_PER_BLOCK as usize), 1, 1], [GEMV_BLOCK, 1, 1])
+    }
+}
+
+impl Kernel for GemmArgs {
+    const NAME: &'static str = "opti_gemm";
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        let token_tiles = token_grid(tokens).div_ceil(GEMM_TILE_TOKENS as u32);
+        ([blocks(self.w.rows, GEMM_TILE_ROWS), token_tiles, 1], [GEMM_BLOCK, 1, 1])
+    }
+}
+
+impl Kernel for GroupNormQuantArgs {
+    const NAME: &'static str = "opti_group_norm_quant";
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        ([self.groups.max(0) as u32, token_grid(tokens), 1], ELEMENTWISE_BLOCK_DIMS)
+    }
+}
+
+impl Kernel for EmbedArgs {
+    const NAME: &'static str = "opti_embed";
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        per_token_dims(self.n_embd, tokens)
+    }
+}
+
+impl Kernel for HcUpMixArgs {
+    const NAME: &'static str = "opti_hc_up_mix";
+    fn launch_dims(&self) -> LaunchDims {
+        ([blocks(self.n_embd, HC_CHANNELS), 1, 1], ELEMENTWISE_BLOCK_DIMS)
+    }
+}
+
+impl Kernel for HcInjectArgs {
+    const NAME: &'static str = "opti_hc_inject";
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        per_token_dims(self.hc.saturating_mul(self.n_embd), tokens)
+    }
+}
+
+impl Kernel for ArgmaxArgs {
+    const NAME: &'static str = "opti_argmax";
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        select_dims(self.vocab, tokens)
+    }
+}
+
+impl Kernel for TopkArgs {
+    const NAME: &'static str = "opti_topk_logits";
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        select_dims(self.vocab, tokens)
+    }
+}
+
+/// Blocks of `opti_argmax` / `opti_topk_logits` along x for a vocabulary.
+pub fn topk_parts(vocab: usize) -> usize {
+    vocab.div_ceil(TOPK_CHUNK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn layouts_match_the_c_structs() {
+        assert_eq!(size_of::<StepInfo>(), 16 + 4 * MAX_T);
+        assert_eq!(offset_of!(StepInfo, seq), 12);
+        assert_eq!(offset_of!(StepInfo, tokens), 16);
+        assert_eq!(size_of::<Mat>(), 40);
+        assert_eq!(offset_of!(Mat, rows), 24);
+        assert_eq!(offset_of!(Mat, format), 36);
+        assert_eq!(size_of::<A8>(), 24);
+        assert_eq!(size_of::<QuantizeA8Args>(), 48);
+        assert_eq!(offset_of!(QuantizeA8Args, n), 40);
+        assert_eq!(size_of::<GemvArgs>(), 104);
+        assert_eq!(offset_of!(GemvArgs, xq), 40);
+        assert_eq!(offset_of!(GemvArgs, step), 80);
+        assert_eq!(offset_of!(GemvArgs, accumulate), 96);
+        assert_eq!(size_of::<GemmArgs>(), 96);
+        assert_eq!(offset_of!(GemmArgs, xq), 40);
+        assert_eq!(offset_of!(GemmArgs, y), 64);
+        assert_eq!(offset_of!(GemmArgs, step), 72);
+        assert_eq!(offset_of!(GemmArgs, y_offset), 80);
+        assert_eq!(offset_of!(GemmArgs, accumulate), 88);
+        assert_eq!(size_of::<GroupNormQuantArgs>(), 72);
+        assert_eq!(offset_of!(GroupNormQuantArgs, groups), 56);
+        assert_eq!(offset_of!(GroupNormQuantArgs, eps), 64);
+        assert_eq!(size_of::<EmbedArgs>(), 64);
+        assert_eq!(offset_of!(EmbedArgs, hc), 56);
+        assert_eq!(size_of::<HcUpMixArgs>(), 120);
+        assert_eq!(offset_of!(HcUpMixArgs, xq), 64);
+        assert_eq!(offset_of!(HcUpMixArgs, lo_stride), 104);
+        assert_eq!(size_of::<HcInjectArgs>(), 40);
+        assert_eq!(offset_of!(HcInjectArgs, hc), 32);
+        assert_eq!(size_of::<ArgmaxArgs>(), 56);
+        assert_eq!(offset_of!(ArgmaxArgs, vocab), 48);
+        assert_eq!(size_of::<TopkArgs>(), 64);
+        assert_eq!(offset_of!(TopkArgs, k), 60);
+    }
+
+    #[test]
+    fn per_token_grids_follow_the_step_size() {
+        use std::ptr::{null, null_mut};
+        let out = A8 { q: null_mut(), d: null_mut(), s: null_mut() };
+        let args = QuantizeA8Args { x: null(), out, step: null(), n: 2048, pad: 0 };
+        assert_eq!(args.launch_dims_for(1).0, [8, 1, 1]);
+        assert_eq!(args.launch_dims_for(37).0, [8, 37, 1]);
+        assert_eq!(args.launch_dims(), args.launch_dims_for(MAX_T));
+    }
+}

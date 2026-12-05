@@ -1,0 +1,22 @@
+[package]
+name = "opti-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+half = { workspace = true }
+rayon = { workspace = true }
+opti-gguf = { workspace = true }
+opti-quant = { workspace = true }
+opti-model = { workspace = true }
+opti-hip = { workspace = true }
+opti-kernels = { workspace = true }
+
+[features]
+# Runs the kernels on the CPU emulator (tests without an AMD GPU).
+emu = ["opti-kernels/emu"]
+
+[dev-dependencies]
+opti-engine = { path = ".", features = ["emu"] }

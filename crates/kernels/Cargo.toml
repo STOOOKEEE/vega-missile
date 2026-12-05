@@ -1,0 +1,25 @@
+[package]
+name = "opti-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[features]
+# Compiles every kernel for the host too and exposes `opti_kernels::emu` (CPU emulation).
+emu = []
+
+[dependencies]
+anyhow = { workspace = true }
+
+[build-dependencies]
+anyhow = { workspace = true }
+cc = "1.2"
+
+[dev-dependencies]
+opti-kernels = { path = ".", features = ["emu"] }
+opti-hip = { workspace = true }
+opti-model = { workspace = true }
+opti-quant = { workspace = true }
+opti-gguf = { workspace = true }
+half = { workspace = true }

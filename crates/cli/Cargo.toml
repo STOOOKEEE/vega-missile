@@ -1,0 +1,22 @@
+[package]
+name = "opti-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "opti"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+opti-gguf = { workspace = true }
+opti-quant = { workspace = true }
+opti-tokenizer = { workspace = true }
+opti-model = { workspace = true }
+opti-engine = { workspace = true }
+
+[features]
+# `--emulate`: run the GPU engine on the CPU kernel emulator (debugging without a MI50).
+emu = ["opti-engine/emu"]

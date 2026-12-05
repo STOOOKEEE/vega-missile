@@ -1,0 +1,690 @@
+// Qwen Sparse Attention (reference: opti_model::qwen4::qsa::step without its projections).
+//
+// Pipeline of one QSA layer step:
+//   opti_attn_prep   q/k RMS + partial NeoX RoPE, K/V appended to the f16 cache
+//   opti_qsa_index   raw index keys stored, blocks completed in this step compressed,
+//                    block scores of the sparse tokens
+//   opti_qsa_select  exact top-(budget/ratio) blocks by radix select -> slot list (or dense)
+//   opti_attn_decode split-K flash decoding over the selected (or all) slots, GQA heads
+//                    sharing one K/V read
+//   opti_attn_merge  merge of the splits, sigmoid output gate, f32 + A8
+#include "include/opti.h"
+
+// ---------------------------------------------------------------------------------------
+// Shared helpers: accurate sin/cos and RoPE
+// ---------------------------------------------------------------------------------------
+// pi/2 as the sum of three floats (Cody-Waite reduction with fma).
+#define ATTN_PIO2_HI 1.57079637050628662109375f
+#define ATTN_PIO2_MID -4.371138828673793e-08f
+#define ATTN_PIO2_LO -1.7151245100058819e-15f
+#define ATTN_TWO_OVER_PI 0.636619746685028f
+#define ATTN_QUADRANT_MASK 3
+// Minimax polynomials on [-pi/4, pi/4] (Cephes sinf / cosf).
+#define ATTN_SIN_C1 -1.6666654611e-1f
+#define ATTN_SIN_C2 8.3321608736e-3f
+#define ATTN_SIN_C3 -1.9515295891e-4f
+#define ATTN_COS_C1 4.166664568298827e-2f
+#define ATTN_COS_C2 -1.388731625493765e-3f
+#define ATTN_COS_C3 2.443315711809948e-5f
+
+#define ATTN_MAX_HEAD_DIM 256
+
+// sin and cos of `x` with ~1 ulp accuracy for |x| up to ~1e6 (RoPE angles of long contexts).
+OPTI_DEVICE void attn_sincos(float x, float* sin_out, float* cos_out) {
+    float k = __builtin_rintf(x * ATTN_TWO_OVER_PI);
+    float r = __builtin_fmaf(-k, ATTN_PIO2_HI, x);
+    r = __builtin_fmaf(-k, ATTN_PIO2_MID, r);
+    r = __builtin_fmaf(-k, ATTN_PIO2_LO, r);
+    float r2 = r * r;
+    float s = r + r * r2 * (ATTN_SIN_C1 + r2 * (ATTN_SIN_C2 + r2 * ATTN_SIN_C3));
+    float c = 1.0f - 0.5f * r2 + r2 * r2 * (ATTN_COS_C1 + r2 * (ATTN_COS_C2 + r2 * ATTN_COS_C3));
+    switch ((int32_t)k & ATTN_QUADRANT_MASK) {
+        case 0: *sin_out = s; *cos_out = c; break;
+        case 1: *sin_out = c; *cos_out = -s; break;
+        case 2: *sin_out = -s; *cos_out = -c; break;
+        default: *sin_out = -c; *cos_out = s; break;
+    }
+}
+
+// Rotates pair (i, i + rope_dim/2) of `head` for position `pos` (Rope::apply).
+OPTI_DEVICE void attn_rope_pair(float* head, int32_t i, int32_t rope_dim, int32_t pos,
+                                const float* inv_freq) {
+    int32_t half_dim = rope_dim / 2;
+    float sin_a, cos_a;
+    attn_sincos((float)pos * inv_freq[i], &sin_a, &cos_a);
+    float x0 = head[i];
+    float x1 = head[i + half_dim];
+    head[i] = x0 * cos_a - x1 * sin_a;
+    head[i + half_dim] = x1 * cos_a + x0 * sin_a;
+}
+
+OPTI_DEVICE float attn_rms_inv(float sum_sq, int32_t n, float eps) {
+    return 1.0f / __builtin_sqrtf(sum_sq / (float)n + eps);
+}
+
+OPTI_DEVICE float attn_sigmoid(float x) { return 1.0f / (1.0f + fast_exp(-x)); }
+
+// ---------------------------------------------------------------------------------------
+// opti_attn_prep
+// ---------------------------------------------------------------------------------------
+#define ATTN_PREP_BLOCK OPTI_WAVE_SIZE
+#define ATTN_PREP_PER_LANE (ATTN_MAX_HEAD_DIM / ATTN_PREP_BLOCK)
+
+enum AttnPrepRole { ATTN_ROLE_Q, ATTN_ROLE_K, ATTN_ROLE_V };
+
+OPTI_KERNEL __launch_bounds__(ATTN_PREP_BLOCK) void opti_attn_prep(const AttnPrepArgs a) {
+    __shared__ float head[ATTN_MAX_HEAD_DIM];
+    int32_t t = (int32_t)block_y();
+    if (t >= a.step->n_tokens) return;
+    int32_t index = (int32_t)block_x();
+    int32_t d_head = a.head_dim;
+    int32_t pos = a.step->pos0 + t;
+    size_t slot = (size_t)(a.step->slot0 + t);
+    uint32_t lane = lane_id();
+    const float* row = a.qkv + (size_t)t * a.qkv_stride;
+    const float* k_section = row + (size_t)a.n_head * 2 * d_head;
+    const float* v_section = k_section + (size_t)a.n_head_kv * d_head;
+
+    AttnPrepRole role = index < a.n_head ? ATTN_ROLE_Q
+                        : index < a.n_head + a.n_head_kv ? ATTN_ROLE_K
+                                                         : ATTN_ROLE_V;
+    if (role == ATTN_ROLE_V) {
+        int32_t kv_head = index - a.n_head - a.n_head_kv;
+        half* dst = a.v_cache + (slot * a.n_head_kv + kv_head) * d_head;
+        for (int32_t d = (int32_t)lane; d < d_head; d += ATTN_PREP_BLOCK) {
+            dst[d] = f32_to_f16(v_section[(size_t)kv_head * d_head + d]);
+        }
+        return;
+    }
+    int32_t kv_head = index - a.n_head;
+    const float* src = role == ATTN_ROLE_Q ? row + (size_t)index * 2 * d_head
+                                           : k_section + (size_t)kv_head * d_head;
+    const float* gain = role == ATTN_ROLE_Q ? a.q_norm : a.k_norm;
+
+    float x[ATTN_PREP_PER_LANE];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int32_t e = 0; e < ATTN_PREP_PER_LANE; ++e) {
+        int32_t d = (int32_t)lane + e * ATTN_PREP_BLOCK;
+        x[e] = d < d_head ? src[d] : 0.0f;
+        sum_sq += x[e] * x[e];
+    }
+    float inv = attn_rms_inv(wave_sum(sum_sq), d_head, a.rms_eps);
+#pragma unroll
+    for (int32_t e = 0; e < ATTN_PREP_PER_LANE; ++e) {
+        int32_t d = (int32_t)lane + e * ATTN_PREP_BLOCK;
+        if (d < d_head) head[d] = x[e] * inv * gain[d];
+    }
+    __syncthreads();
+    for (int32_t i = (int32_t)lane; i < a.rope_dim / 2; i += ATTN_PREP_BLOCK) {
+        attn_rope_pair(head, i, a.rope_dim, pos, a.rope_inv_freq);
+    }
+    __syncthreads();
+    if (role == ATTN_ROLE_Q) {
+        float* dst = a.q_out + ((size_t)t * a.n_head + index) * d_head;
+        for (int32_t d = (int32_t)lane; d < d_head; d += ATTN_PREP_BLOCK) dst[d] = head[d];
+    } else {
+        half* dst = a.k_cache + (slot * a.n_head_kv + kv_head) * d_head;
+        for (int32_t d = (int32_t)lane; d < d_head; d += ATTN_PREP_BLOCK) dst[d] = f32_to_f16(head[d]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// opti_qsa_index
+// ---------------------------------------------------------------------------------------
+#define QSA_INDEX_BLOCK 256
+#define QSA_INDEX_WAVES (QSA_INDEX_BLOCK / OPTI_WAVE_SIZE)
+#define QSA_TILE_BLOCKS 32
+#define QSA_CHUNK 16
+#define QSA_MAX_DIM 128
+#define QSA_MAX_HEADS 8
+#define QSA_MAX_QDIM 512
+// Tokens whose queries are in LDS at once (one thread per (block, token) when scoring).
+#define QSA_QUERY_TOKENS 8
+// Blocks completed in this step compressed per pass (written to `blocks` before scoring).
+#define QSA_FRESH_CHUNK 4
+// +1 float per token: the two tokens of a wave read different banks.
+#define QSA_QUERY_STRIDE (QSA_MAX_QDIM + 1)
+// +1 float per block row: the 32 blocks of a tile read 32 different banks.
+#define QSA_TILE_STRIDE (QSA_CHUNK + 1)
+#define QSA_DIMS_PER_LANE (QSA_MAX_DIM / OPTI_WAVE_SIZE)
+
+static_assert(QSA_TILE_BLOCKS * QSA_QUERY_TOKENS == QSA_INDEX_BLOCK, "one thread per (block, token)");
+
+struct QsaIndexShared {
+    float query[QSA_QUERY_TOKENS][QSA_QUERY_STRIDE];
+    float fresh[QSA_FRESH_CHUNK][QSA_MAX_DIM];
+    float tile[QSA_TILE_BLOCKS][QSA_TILE_STRIDE];
+};
+
+struct QsaIndexStep {
+    int32_t n_tokens;
+    int32_t slot0;
+    int32_t pos0;
+    int32_t first_pos;   // rotary position of slot 0
+    int32_t before;      // complete blocks before the step
+    int32_t after;       // complete blocks after the step
+    int32_t tile_first;  // first block of this workgroup
+    int32_t fresh_lo;    // blocks completed in this step that fall in this tile
+    int32_t fresh_hi;
+};
+
+// A range [first, first + n) of fresh blocks or of the step's tokens.
+struct QsaRange {
+    int32_t first;
+    int32_t n;
+};
+
+OPTI_DEVICE QsaRange qsa_range(int32_t first, int32_t end, int32_t max_n) {
+    int32_t left = end - first;
+    return QsaRange{first, left < max_n ? left : max_n};
+}
+
+// Raw index key value of `slot`: from this step's input, else from the raw cache.
+OPTI_DEVICE float qsa_raw_key(const QsaIndexArgs& a, const QsaIndexStep& s, int32_t slot, int32_t d) {
+    if (slot >= s.slot0) return a.idx_k[(size_t)(slot - s.slot0) * a.idx_stride + d];
+    return a.raw[(size_t)(slot % a.raw_rows) * a.dim + d];
+}
+
+OPTI_DEVICE void qsa_store_raw(const QsaIndexArgs& a, const QsaIndexStep& s) {
+    int32_t total = s.n_tokens * a.dim;
+    for (int32_t e = (int32_t)thread_x(); e < total; e += QSA_INDEX_BLOCK) {
+        int32_t t = e / a.dim;
+        int32_t d = e % a.dim;
+        a.raw[(size_t)((s.slot0 + t) % a.raw_rows) * a.dim + d] = a.idx_k[(size_t)t * a.idx_stride + d];
+    }
+}
+
+// Mean of the raw keys of each fresh block of `blocks`, RMS-normalised (rotation done
+// afterwards), into sh.fresh.
+OPTI_DEVICE void qsa_compress_fresh(const QsaIndexArgs& a, const QsaIndexStep& s, QsaRange blocks,
+                                    QsaIndexShared& sh) {
+    uint32_t lane = lane_id();
+    for (int32_t n = (int32_t)wave_id(); n < blocks.n; n += QSA_INDEX_WAVES) {
+        int32_t first_slot = (blocks.first + n) * a.ratio;
+        float mean[QSA_DIMS_PER_LANE];
+        float sum_sq = 0.0f;
+#pragma unroll
+        for (int32_t e = 0; e < QSA_DIMS_PER_LANE; ++e) {
+            int32_t d = (int32_t)lane + e * OPTI_WAVE_SIZE;
+            float sum = 0.0f;
+            if (d < a.dim) {
+                for (int32_t i = 0; i < a.ratio; ++i) sum += qsa_raw_key(a, s, first_slot + i, d);
+            }
+            mean[e] = sum / (float)a.ratio;
+            sum_sq += mean[e] * mean[e];
+        }
+        float inv = attn_rms_inv(wave_sum(sum_sq), a.dim, a.rms_eps);
+#pragma unroll
+        for (int32_t e = 0; e < QSA_DIMS_PER_LANE; ++e) {
+            int32_t d = (int32_t)lane + e * OPTI_WAVE_SIZE;
+            if (d < a.dim) sh.fresh[n][d] = mean[e] * inv * a.k_norm[d];
+        }
+    }
+}
+
+// RoPE of the fresh blocks (at their first position), then stored to `blocks`.
+OPTI_DEVICE void qsa_rotate_fresh(const QsaIndexArgs& a, const QsaIndexStep& s, QsaRange blocks,
+                                  QsaIndexShared& sh) {
+    int32_t pairs = a.rope_dim / 2;
+    for (int32_t e = (int32_t)thread_x(); e < blocks.n * pairs; e += QSA_INDEX_BLOCK) {
+        int32_t n = e / pairs;
+        int32_t pos = s.first_pos + (blocks.first + n) * a.ratio;
+        attn_rope_pair(sh.fresh[n], e % pairs, a.rope_dim, pos, a.rope_inv_freq);
+    }
+}
+
+OPTI_DEVICE void qsa_store_fresh(const QsaIndexArgs& a, QsaRange blocks, const QsaIndexShared& sh) {
+    int32_t total = blocks.n * a.dim;
+    for (int32_t e = (int32_t)thread_x(); e < total; e += QSA_INDEX_BLOCK) {
+        int32_t n = e / a.dim;
+        a.blocks[(size_t)(blocks.first + n) * a.dim + e % a.dim] = sh.fresh[n][e % a.dim];
+    }
+}
+
+// Compresses the tile's fresh blocks QSA_FRESH_CHUNK at a time into `blocks`; the final
+// barrier makes them visible to the whole workgroup.
+OPTI_DEVICE void qsa_compress_tile(const QsaIndexArgs& a, const QsaIndexStep& s, QsaIndexShared& sh) {
+    for (int32_t first = s.fresh_lo; first < s.fresh_hi; first += QSA_FRESH_CHUNK) {
+        QsaRange blocks = qsa_range(first, s.fresh_hi, QSA_FRESH_CHUNK);
+        qsa_compress_fresh(a, s, blocks, sh);
+        __syncthreads();
+        qsa_rotate_fresh(a, s, blocks, sh);
+        __syncthreads();
+        qsa_store_fresh(a, blocks, sh);
+        __syncthreads();
+    }
+}
+
+// RMS-normalised and rotated index queries of the tokens of `tokens`, in sh.query.
+OPTI_DEVICE void qsa_prepare_queries(const QsaIndexArgs& a, const QsaIndexStep& s, QsaRange tokens,
+                                     QsaIndexShared& sh) {
+    uint32_t lane = lane_id();
+    for (int32_t task = (int32_t)wave_id(); task < tokens.n * a.n_heads; task += QSA_INDEX_WAVES) {
+        int32_t t = task / a.n_heads;
+        int32_t h = task % a.n_heads;
+        const float* src = a.idx_q + (size_t)(tokens.first + t) * a.idx_stride + (size_t)h * a.dim;
+        float x[QSA_DIMS_PER_LANE];
+        float sum_sq = 0.0f;
+#pragma unroll
+        for (int32_t e = 0; e < QSA_DIMS_PER_LANE; ++e) {
+            int32_t d = (int32_t)lane + e * OPTI_WAVE_SIZE;
+            x[e] = d < a.dim ? src[d] : 0.0f;
+            sum_sq += x[e] * x[e];
+        }
+        float inv = attn_rms_inv(wave_sum(sum_sq), a.dim, a.rms_eps);
+#pragma unroll
+        for (int32_t e = 0; e < QSA_DIMS_PER_LANE; ++e) {
+            int32_t d = (int32_t)lane + e * OPTI_WAVE_SIZE;
+            if (d < a.dim) sh.query[t][h * a.dim + d] = x[e] * inv * a.q_norm[d];
+        }
+    }
+    __syncthreads();
+    int32_t pairs = a.rope_dim / 2;
+    for (int32_t e = (int32_t)thread_x(); e < tokens.n * a.n_heads * pairs; e += QSA_INDEX_BLOCK) {
+        int32_t head = e / pairs;
+        int32_t t = head / a.n_heads;
+        float* vec = sh.query[t] + (head % a.n_heads) * a.dim;
+        attn_rope_pair(vec, e % pairs, a.rope_dim, s.pos0 + tokens.first + t, a.rope_inv_freq);
+    }
+    __syncthreads();
+}
+
+// Loads dims [d0, d0 + QSA_CHUNK) of the tile's compressed keys (complete blocks only).
+OPTI_DEVICE void qsa_load_tile(const QsaIndexArgs& a, const QsaIndexStep& s, int32_t d0, QsaIndexShared& sh) {
+    for (int32_t e = (int32_t)thread_x(); e < QSA_TILE_BLOCKS * QSA_CHUNK; e += QSA_INDEX_BLOCK) {
+        int32_t local = e / QSA_CHUNK;
+        int32_t d = d0 + e % QSA_CHUNK;
+        int32_t b = s.tile_first + local;
+        sh.tile[local][e % QSA_CHUNK] = b < s.after ? a.blocks[(size_t)b * a.dim + d] : 0.0f;
+    }
+}
+
+// score[t][b] = sum_h relu(q_th . k_b) / sqrt(dim) for the tokens of `tokens`, one thread
+// per (block, token). Ends on a barrier (sh.query may be refilled).
+OPTI_DEVICE void qsa_score(const QsaIndexArgs& a, const QsaIndexStep& s, QsaRange tokens, QsaIndexShared& sh) {
+    int32_t local = (int32_t)thread_x() % QSA_TILE_BLOCKS;
+    int32_t t = (int32_t)thread_x() / QSA_TILE_BLOCKS;
+    bool live = t < tokens.n;
+    float acc[QSA_MAX_HEADS];
+#pragma unroll
+    for (int32_t h = 0; h < QSA_MAX_HEADS; ++h) acc[h] = 0.0f;
+
+    for (int32_t d0 = 0; d0 < a.dim; d0 += QSA_CHUNK) {
+        qsa_load_tile(a, s, d0, sh);
+        __syncthreads();
+        if (live) {
+            const float* query = sh.query[t] + d0;
+#pragma unroll
+            for (int32_t dd = 0; dd < QSA_CHUNK; ++dd) {
+                float key = sh.tile[local][dd];
+#pragma unroll
+                for (int32_t h = 0; h < QSA_MAX_HEADS; ++h) {
+                    if (h < a.n_heads) acc[h] += key * query[h * a.dim + dd];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    int32_t token = tokens.first + t;
+    int32_t b = s.tile_first + local;
+    int32_t complete = live ? (s.slot0 + token + 1) / a.ratio : 0;
+    if (complete <= a.block_budget || b >= complete) return;
+    float score = 0.0f;
+#pragma unroll
+    for (int32_t h = 0; h < QSA_MAX_HEADS; ++h) {
+        if (h < a.n_heads) score += __builtin_fmaxf(acc[h], 0.0f);
+    }
+    a.scores[(size_t)token * a.max_blocks + b] = score * (1.0f / __builtin_sqrtf((float)a.dim));
+}
+
+OPTI_KERNEL __launch_bounds__(QSA_INDEX_BLOCK) void opti_qsa_index(const QsaIndexArgs a) {
+    __shared__ QsaIndexShared sh;
+    QsaIndexStep s;
+    s.n_tokens = a.step->n_tokens;
+    s.slot0 = a.step->slot0;
+    s.pos0 = a.step->pos0;
+    s.first_pos = s.pos0 - s.slot0;
+    s.before = s.slot0 / a.ratio;
+    s.after = (s.slot0 + s.n_tokens) / a.ratio;
+    s.tile_first = (int32_t)block_x() * QSA_TILE_BLOCKS;
+    s.fresh_lo = s.before > s.tile_first ? s.before : s.tile_first;
+    int32_t tile_end = s.tile_first + QSA_TILE_BLOCKS;
+    s.fresh_hi = s.after < tile_end ? s.after : tile_end;
+    if (s.fresh_hi < s.fresh_lo) s.fresh_hi = s.fresh_lo;
+
+    if (block_x() == 0) qsa_store_raw(a, s);
+    // The last token sees the most complete blocks: no sparse token below it, none at all.
+    bool scoring = s.after > a.block_budget && s.after > s.tile_first;
+    if (s.fresh_hi == s.fresh_lo && !scoring) return;
+
+    qsa_compress_tile(a, s, sh);
+    if (!scoring) return;
+    for (int32_t t0 = 0; t0 < s.n_tokens; t0 += QSA_QUERY_TOKENS) {
+        QsaRange tokens = qsa_range(t0, s.n_tokens, QSA_QUERY_TOKENS);
+        qsa_prepare_queries(a, s, tokens, sh);
+        qsa_score(a, s, tokens, sh);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// opti_qsa_select
+// ---------------------------------------------------------------------------------------
+#define QSA_SELECT_BLOCK 512
+#define QSA_RADIX_BITS 8
+#define QSA_RADIX_BINS (1 << QSA_RADIX_BITS)
+#define QSA_RADIX_PASSES 4
+#define QSA_RADIX_DIGIT_MASK (QSA_RADIX_BINS - 1)
+#define QSA_SIGN_BIT 0x80000000u
+#define QSA_NO_SLOT (-1)
+#define QSA_DENSE (-1)
+
+struct QsaSelectShared {
+    uint32_t hist[QSA_RADIX_BINS];
+    int32_t scan[QSA_SELECT_BLOCK];
+    uint32_t prefix;
+    int32_t remaining;
+};
+
+// Unsigned key with the order of f32::total_cmp.
+OPTI_DEVICE uint32_t qsa_order_key(float x) {
+    uint32_t bits = as_uint(x);
+    return (bits & QSA_SIGN_BIT) ? ~bits : (bits | QSA_SIGN_BIT);
+}
+
+// Block-wide exclusive prefix sum (Hillis-Steele in LDS); every thread must call it.
+OPTI_DEVICE int32_t qsa_exclusive_scan(int32_t value, int32_t* buf) {
+    uint32_t tid = thread_x();
+    buf[tid] = value;
+    __syncthreads();
+    for (uint32_t offset = 1; offset < QSA_SELECT_BLOCK; offset <<= 1) {
+        int32_t add = tid >= offset ? buf[tid - offset] : 0;
+        __syncthreads();
+        buf[tid] += add;
+        __syncthreads();
+    }
+    int32_t inclusive = buf[tid];
+    __syncthreads();
+    return inclusive - value;
+}
+
+// Radix select: key of the k-th largest score (in sh.prefix) and how many scores equal to it
+// belong to the top k (in sh.remaining).
+OPTI_DEVICE void qsa_radix_select(const float* scores, int32_t n, int32_t k, QsaSelectShared& sh) {
+    uint32_t tid = thread_x();
+    if (tid == 0) {
+        sh.prefix = 0;
+        sh.remaining = k;
+    }
+    uint32_t mask = 0;
+    for (int32_t pass = 0; pass < QSA_RADIX_PASSES; ++pass) {
+        int32_t shift = (QSA_RADIX_PASSES - 1 - pass) * QSA_RADIX_BITS;
+        for (uint32_t bin = tid; bin < QSA_RADIX_BINS; bin += QSA_SELECT_BLOCK) sh.hist[bin] = 0;
+        __syncthreads();
+        uint32_t prefix = sh.prefix;
+        for (int32_t i = (int32_t)tid; i < n; i += QSA_SELECT_BLOCK) {
+            uint32_t key = qsa_order_key(scores[i]);
+            if ((key & mask) == prefix) atomic_add(&sh.hist[(key >> shift) & QSA_RADIX_DIGIT_MASK], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int32_t above = 0;
+            for (int32_t digit = QSA_RADIX_DIGIT_MASK; digit >= 0; --digit) {
+                int32_t count = (int32_t)sh.hist[digit];
+                if (above + count >= sh.remaining) {
+                    sh.prefix = prefix | ((uint32_t)digit << shift);
+                    sh.remaining -= above;
+                    break;
+                }
+                above += count;
+            }
+        }
+        mask |= (uint32_t)QSA_RADIX_DIGIT_MASK << shift;
+        __syncthreads();
+    }
+}
+
+OPTI_KERNEL __launch_bounds__(QSA_SELECT_BLOCK) void opti_qsa_select(const QsaSelectArgs a) {
+    __shared__ QsaSelectShared sh;
+    int32_t t = (int32_t)block_x();
+    if (t >= a.step->n_tokens) return;
+    int32_t tid = (int32_t)thread_x();
+    int32_t slot = a.step->slot0 + t;
+    int32_t complete = (slot + 1) / a.ratio;
+    if (complete <= a.block_budget) {
+        if (tid == 0) a.n_sel[t] = QSA_DENSE;
+        return;
+    }
+    const float* scores = a.scores + (size_t)t * a.max_blocks;
+    qsa_radix_select(scores, complete, a.block_budget, sh);
+    uint32_t threshold = sh.prefix;
+    int32_t need_equal = sh.remaining;
+
+    // Each thread owns a contiguous range of blocks so the output stays in block order.
+    int32_t per_thread = (complete + QSA_SELECT_BLOCK - 1) / QSA_SELECT_BLOCK;
+    int32_t lo = tid * per_thread;
+    int32_t hi = lo + per_thread < complete ? lo + per_thread : complete;
+    int32_t greater = 0;
+    int32_t equal = 0;
+    for (int32_t b = lo; b < hi; ++b) {
+        uint32_t key = qsa_order_key(scores[b]);
+        greater += key > threshold;
+        equal += key == threshold;
+    }
+    int32_t equal_before = qsa_exclusive_scan(equal, sh.scan);
+    int32_t take_equal = need_equal - equal_before;
+    take_equal = take_equal < 0 ? 0 : (take_equal > equal ? equal : take_equal);
+    int32_t out = qsa_exclusive_scan(greater + take_equal, sh.scan);
+
+    int32_t* sel = a.sel + (size_t)t * a.sel_stride;
+    for (int32_t b = lo; b < hi; ++b) {
+        uint32_t key = qsa_order_key(scores[b]);
+        bool take = key > threshold;
+        if (key == threshold && take_equal > 0) {
+            take = true;
+            --take_equal;
+        }
+        if (!take) continue;
+        for (int32_t i = 0; i < a.ratio; ++i) sel[out * a.ratio + i] = b * a.ratio + i;
+        ++out;
+    }
+
+    // The unfinished block's tokens, then -1 padding.
+    int32_t chosen = a.block_budget * a.ratio;
+    int32_t tail_first = complete * a.ratio;
+    int32_t n_sel = chosen + (slot + 1 - tail_first);
+    for (int32_t i = chosen + tid; i < a.sel_stride; i += QSA_SELECT_BLOCK) {
+        sel[i] = i < n_sel ? tail_first + (i - chosen) : QSA_NO_SLOT;
+    }
+    if (tid == 0) a.n_sel[t] = n_sel;
+}
+
+// ---------------------------------------------------------------------------------------
+// opti_attn_decode
+// ---------------------------------------------------------------------------------------
+#define ATTN_DECODE_BLOCK 256
+#define ATTN_DECODE_WAVES (ATTN_DECODE_BLOCK / OPTI_WAVE_SIZE)
+// 16 lanes (one DPP row) share one key; a wave scores 4 keys at once.
+#define ATTN_ROW_LANES 16
+#define ATTN_ROWS_PER_WAVE (OPTI_WAVE_SIZE / ATTN_ROW_LANES)
+#define ATTN_MAX_DIMS_PER_LANE (ATTN_MAX_HEAD_DIM / ATTN_ROW_LANES)
+#define ATTN_MAX_GROUP 8
+#define ATTN_HEADS_PER_WAVE (ATTN_MAX_GROUP / ATTN_DECODE_WAVES)
+#define ATTN_PARTIAL_EXTRA 2  // m, l after the D accumulators
+
+OPTI_DEVICE float attn_row_sum(float x) {
+    x += dpp_move<OPTI_DPP_QUAD_PERM_XOR1>(x, 0.0f);
+    x += dpp_move<OPTI_DPP_QUAD_PERM_XOR2>(x, 0.0f);
+    x += dpp_move<OPTI_DPP_ROW_HALF_MIRROR>(x, 0.0f);
+    x += dpp_move<OPTI_DPP_ROW_MIRROR>(x, 0.0f);
+    return x;
+}
+
+// Online-softmax state of one query head over the keys of one DPP row.
+struct AttnRunning {
+    float m;
+    float l;
+    float acc[ATTN_MAX_DIMS_PER_LANE];
+};
+
+// Merges the four rows of the wave into row 0 and writes the split's partial.
+OPTI_DEVICE void attn_write_partial(AttnRunning& run, int32_t dims, float* dst, int32_t head_dim) {
+    uint32_t lane = lane_id();
+    uint32_t row_lane = lane % ATTN_ROW_LANES;
+    float m_rows[ATTN_ROWS_PER_WAVE];
+    float m_max = -__builtin_inff();
+#pragma unroll
+    for (int32_t r = 0; r < ATTN_ROWS_PER_WAVE; ++r) {
+        m_rows[r] = wave_shuffle(run.m, row_lane + r * ATTN_ROW_LANES);
+        m_max = __builtin_fmaxf(m_max, m_rows[r]);
+    }
+    float l_total = 0.0f;
+    float acc[ATTN_MAX_DIMS_PER_LANE];
+#pragma unroll
+    for (int32_t e = 0; e < ATTN_MAX_DIMS_PER_LANE; ++e) acc[e] = 0.0f;
+#pragma unroll
+    for (int32_t r = 0; r < ATTN_ROWS_PER_WAVE; ++r) {
+        uint32_t src = row_lane + r * ATTN_ROW_LANES;
+        float factor = m_rows[r] == -__builtin_inff() ? 0.0f : fast_exp(m_rows[r] - m_max);
+        l_total += wave_shuffle(run.l, src) * factor;
+#pragma unroll
+        for (int32_t e = 0; e < ATTN_MAX_DIMS_PER_LANE; ++e) {
+            if (e < dims) acc[e] += wave_shuffle(run.acc[e], src) * factor;
+        }
+    }
+    if (lane >= ATTN_ROW_LANES) return;
+#pragma unroll
+    for (int32_t e = 0; e < ATTN_MAX_DIMS_PER_LANE; ++e) {
+        if (e < dims) dst[row_lane * dims + e] = acc[e];
+    }
+    if (lane == 0) {
+        dst[head_dim] = m_max;
+        dst[head_dim + 1] = l_total;
+    }
+}
+
+OPTI_KERNEL __launch_bounds__(ATTN_DECODE_BLOCK) void opti_attn_decode(const AttnDecodeArgs a) {
+    int32_t t = (int32_t)block_y();
+    if (t >= a.step->n_tokens) return;
+    int32_t kv_head = (int32_t)block_x() / a.n_split;
+    int32_t split = (int32_t)block_x() % a.n_split;
+    int32_t group = a.n_head / a.n_head_kv;
+    int32_t heads_per_wave = (group + ATTN_DECODE_WAVES - 1) / ATTN_DECODE_WAVES;
+    int32_t first_head = (int32_t)wave_id() * heads_per_wave;
+    if (first_head >= group) return;
+
+    int32_t slot = a.step->slot0 + t;
+    int32_t n_sel = a.n_sel[t];
+    int32_t n = n_sel < 0 ? slot + 1 : n_sel;
+    int32_t chunk = (n + a.n_split - 1) / a.n_split;
+    int32_t lo = split * chunk;
+    int32_t hi = lo + chunk < n ? lo + chunk : n;
+    const int32_t* sel = a.sel + (size_t)t * a.sel_stride;
+
+    uint32_t lane = lane_id();
+    int32_t row = (int32_t)(lane / ATTN_ROW_LANES);
+    int32_t dims = a.head_dim / ATTN_ROW_LANES;
+    int32_t d0 = (int32_t)(lane % ATTN_ROW_LANES) * dims;
+    float scale = 1.0f / __builtin_sqrtf((float)a.head_dim);
+
+    bool head_live[ATTN_HEADS_PER_WAVE];
+    float q[ATTN_HEADS_PER_WAVE][ATTN_MAX_DIMS_PER_LANE];
+    AttnRunning run[ATTN_HEADS_PER_WAVE];
+#pragma unroll
+    for (int32_t i = 0; i < ATTN_HEADS_PER_WAVE; ++i) {
+        int32_t g = first_head + i;
+        head_live[i] = i < heads_per_wave && g < group;
+        const float* qh = a.q + ((size_t)t * a.n_head + kv_head * group + g) * a.head_dim + d0;
+        run[i].m = -__builtin_inff();
+        run[i].l = 0.0f;
+#pragma unroll
+        for (int32_t e = 0; e < ATTN_MAX_DIMS_PER_LANE; ++e) {
+            q[i][e] = head_live[i] && e < dims ? qh[e] : 0.0f;
+            run[i].acc[e] = 0.0f;
+        }
+    }
+
+    size_t kv_row = (size_t)a.n_head_kv * a.head_dim;
+    for (int32_t base = lo; base < hi; base += ATTN_ROWS_PER_WAVE) {
+        int32_t index = base + row;
+        bool key_live = index < hi;
+        int32_t key_slot = key_live ? (n_sel < 0 ? index : sel[index]) : 0;
+        size_t offset = (size_t)key_slot * kv_row + (size_t)kv_head * a.head_dim + d0;
+        const half* k = a.k_cache + offset;
+        const half* v = a.v_cache + offset;
+
+        float dot[ATTN_HEADS_PER_WAVE];
+#pragma unroll
+        for (int32_t i = 0; i < ATTN_HEADS_PER_WAVE; ++i) dot[i] = 0.0f;
+#pragma unroll
+        for (int32_t e = 0; e < ATTN_MAX_DIMS_PER_LANE; ++e) {
+            if (e < dims) {
+                float ke = f16_to_f32(k[e]);
+#pragma unroll
+                for (int32_t i = 0; i < ATTN_HEADS_PER_WAVE; ++i) dot[i] += q[i][e] * ke;
+            }
+        }
+#pragma unroll
+        for (int32_t i = 0; i < ATTN_HEADS_PER_WAVE; ++i) {
+            float score = attn_row_sum(dot[i]) * scale;
+            if (!key_live || !head_live[i]) continue;
+            float m_new = __builtin_fmaxf(run[i].m, score);
+            float correction = fast_exp(run[i].m - m_new);
+            float p = fast_exp(score - m_new);
+            run[i].m = m_new;
+            run[i].l = run[i].l * correction + p;
+#pragma unroll
+            for (int32_t e = 0; e < ATTN_MAX_DIMS_PER_LANE; ++e) {
+                if (e < dims) run[i].acc[e] = run[i].acc[e] * correction + p * f16_to_f32(v[e]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int32_t i = 0; i < ATTN_HEADS_PER_WAVE; ++i) {
+        if (!head_live[i]) continue;
+        int32_t qh = kv_head * group + first_head + i;
+        float* dst = a.partial +
+                     (((size_t)t * a.n_head + qh) * a.n_split + split) * (a.head_dim + ATTN_PARTIAL_EXTRA);
+        attn_write_partial(run[i], dims, dst, a.head_dim);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// opti_attn_merge
+// ---------------------------------------------------------------------------------------
+#define ATTN_MERGE_BLOCK 256
+
+OPTI_KERNEL __launch_bounds__(ATTN_MERGE_BLOCK) void opti_attn_merge(const AttnMergeArgs a) {
+    int32_t t = (int32_t)block_y();
+    if (t >= a.step->n_tokens) return;
+    int32_t width = a.n_head * a.head_dim;
+    int32_t wave_first = (int32_t)(block_x() * ATTN_MERGE_BLOCK + wave_id() * OPTI_WAVE_SIZE);
+    int32_t valid = a8_valid_lanes(wave_first, width);
+    if (valid == 0) return;
+    bool live = (int32_t)lane_id() < valid;
+    int32_t e = live ? wave_first + (int32_t)lane_id() : wave_first;
+    int32_t h = e / a.head_dim;
+    int32_t d = e % a.head_dim;
+    int32_t stride = a.head_dim + ATTN_PARTIAL_EXTRA;
+    const float* part = a.partial + ((size_t)t * a.n_head + h) * a.n_split * stride;
+
+    float m_max = -__builtin_inff();
+    for (int32_t s = 0; s < a.n_split; ++s) m_max = __builtin_fmaxf(m_max, part[s * stride + a.head_dim]);
+    float l_total = 0.0f;
+    float o = 0.0f;
+    for (int32_t s = 0; s < a.n_split; ++s) {
+        float m = part[s * stride + a.head_dim];
+        if (m == -__builtin_inff()) continue;
+        float factor = fast_exp(m - m_max);
+        l_total += part[s * stride + a.head_dim + 1] * factor;
+        o += part[s * stride + d] * factor;
+    }
+    float gate = a.qkv[(size_t)t * a.qkv_stride + (size_t)h * 2 * a.head_dim + a.head_dim + d];
+    o = o / l_total * attn_sigmoid(gate);
+    o = live ? o : 0.0f;
+    int64_t base = (int64_t)t * width + wave_first;
+    if (live) a.out[base + lane_id()] = o;
+    if (a.out_a8.q != nullptr) a8_store_wave(a.out_a8, base, valid, o);
+}

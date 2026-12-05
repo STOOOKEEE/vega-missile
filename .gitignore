@@ -1,0 +1,8 @@
+/target
+*.gguf
+*.hsaco
+/tests/fixtures/*.bin
+/tests/fixtures/tiny-*/
+__pycache__/
+.venv/
+/tests/fixtures/looped-qwen4/
