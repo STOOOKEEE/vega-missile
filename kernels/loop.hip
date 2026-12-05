@@ -1,9 +1,9 @@
-// opti_loop_mix: the bridges of a recurrent-depth core (Looped-Qwen4), see args/loop.h.
-#include "include/opti.h"
+// vm_loop_mix: the bridges of a recurrent-depth core (Looped-Qwen4), see args/loop.h.
+#include "include/vm.h"
 
 #define LOOP_BLOCK 256
 
-OPTI_KERNEL __launch_bounds__(LOOP_BLOCK) void opti_loop_mix(const LoopMixArgs a) {
+VM_KERNEL __launch_bounds__(LOOP_BLOCK) void vm_loop_mix(const LoopMixArgs a) {
     const int32_t t = (int32_t)block_y();
     if (t >= a.step->n_tokens) return;
     const int32_t e = a.n_embd;

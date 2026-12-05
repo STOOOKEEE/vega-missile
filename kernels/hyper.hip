@@ -1,20 +1,20 @@
 // Gated Residual (Qwen4) read and write sides; reference: qwen4::hyper::{mix, inject}.
-#include "include/opti.h"
+#include "include/vm.h"
 
 #define HC_BLOCK 256
 #define HC_MAX_RANK 384
 #define HC_MAX_STREAMS 4
 // Channels of x per block (one A8 group), lanes per gate row, rows per wave and per pass.
-#define HC_CHANNELS OPTI_QBLOCK
+#define HC_CHANNELS VM_QBLOCK
 #define HC_ROW_LANES 8
-#define HC_ROWS_PER_WAVE (OPTI_WAVE_SIZE / HC_ROW_LANES)
+#define HC_ROWS_PER_WAVE (VM_WAVE_SIZE / HC_ROW_LANES)
 #define HC_ROWS_PER_PASS (HC_BLOCK / HC_ROW_LANES)
 // Tokens whose low-rank inputs and gates are in LDS at once.
 #define HC_TOKEN_TILE 8
 
 // silu(lo[t][k] / hc) for the tokens [t0, t0 + n) and every low-rank index, in LDS as
 // low[k][t - t0] so that a gate row reads the tokens of one k at consecutive addresses.
-OPTI_DEVICE void hc_load_low_rank(const HcUpMixArgs& a, int32_t t0, int32_t n, float* low) {
+VM_DEVICE void hc_load_low_rank(const HcUpMixArgs& a, int32_t t0, int32_t n, float* low) {
     const int32_t rank = a.up.cols;
     const float inv_hc = 1.0f / (float)a.hc;
     for (int32_t i = (int32_t)thread_x(); i < n * rank; i += HC_BLOCK) {
@@ -25,7 +25,7 @@ OPTI_DEVICE void hc_load_low_rank(const HcUpMixArgs& a, int32_t t0, int32_t n, f
 }
 
 // Writes inject_out[t][s] = 2σ(lo[t][rank + s] / hc) (block 0 only).
-OPTI_DEVICE void hc_store_inject(const HcUpMixArgs& a, int32_t n_tokens) {
+VM_DEVICE void hc_store_inject(const HcUpMixArgs& a, int32_t n_tokens) {
     if (a.inject_out == nullptr || block_x() != 0) return;
     for (int32_t i = (int32_t)thread_x(); i < n_tokens * a.hc; i += HC_BLOCK) {
         const int32_t t = i / a.hc;
@@ -36,7 +36,7 @@ OPTI_DEVICE void hc_store_inject(const HcUpMixArgs& a, int32_t n_tokens) {
 
 // Gate rows (s·E + c) are dot products of length rank: HC_ROW_LANES lanes share a row
 // (coalesced reads, 3-step swizzle reduction), so a wave works on 8 rows at once.
-OPTI_DEVICE float hc_row_lanes_sum(float x) {
+VM_DEVICE float hc_row_lanes_sum(float x) {
     x += swizzle_xor<4>(x);
     x += swizzle_xor<2>(x);
     return x + swizzle_xor<1>(x);
@@ -45,7 +45,7 @@ OPTI_DEVICE float hc_row_lanes_sum(float x) {
 // σ(up[row]·low[t]) · xn[t0 + t][row] for the n tokens of the tile into mixed[t][s][cl];
 // every lane calls it.
 template <int FORMAT>
-OPTI_DEVICE void hc_gate_rows(const HcUpMixArgs& a, int32_t t0, int32_t n, const float* low, float* mixed) {
+VM_DEVICE void hc_gate_rows(const HcUpMixArgs& a, int32_t t0, int32_t n, const float* low, float* mixed) {
     const int32_t rank = a.up.cols;
     const int32_t width = a.hc * a.n_embd;
     const int32_t sub = (int32_t)(lane_id() % HC_ROW_LANES);
@@ -78,7 +78,7 @@ OPTI_DEVICE void hc_gate_rows(const HcUpMixArgs& a, int32_t t0, int32_t n, const
 
 // x = mean over streams of the tile's mixed rows, then its A8; wave w finishes tokens
 // w, w + 4, ... of the tile.
-OPTI_DEVICE void hc_store_mixed(const HcUpMixArgs& a, int32_t t0, int32_t n, const float* mixed) {
+VM_DEVICE void hc_store_mixed(const HcUpMixArgs& a, int32_t t0, int32_t n, const float* mixed) {
     const int32_t first = (int32_t)block_x() * HC_CHANNELS;
     const int32_t cl = (int32_t)lane_id();
     const bool valid = cl < HC_CHANNELS && first + cl < a.n_embd;
@@ -98,7 +98,7 @@ OPTI_DEVICE void hc_store_mixed(const HcUpMixArgs& a, int32_t t0, int32_t n, con
 // Grid ceil(n_embd / HC_CHANNELS); up.cols <= HC_MAX_RANK, hc <= HC_MAX_STREAMS,
 // n_embd % 32 == 0. A block computes HC_CHANNELS channels of x for the T tokens, in tiles
 // of HC_TOKEN_TILE tokens.
-OPTI_KERNEL __launch_bounds__(HC_BLOCK) void opti_hc_up_mix(const HcUpMixArgs a) {
+VM_KERNEL __launch_bounds__(HC_BLOCK) void vm_hc_up_mix(const HcUpMixArgs a) {
     __shared__ float low[HC_TOKEN_TILE * HC_MAX_RANK];
     __shared__ float mixed[HC_TOKEN_TILE * HC_MAX_STREAMS * HC_CHANNELS];
     const int32_t n_tokens = a.step->n_tokens;
@@ -110,10 +110,10 @@ OPTI_KERNEL __launch_bounds__(HC_BLOCK) void opti_hc_up_mix(const HcUpMixArgs a)
         // Also orders the previous tile's reads of `mixed` before this tile's writes.
         __syncthreads();
         switch (a.up.format) {
-            case OPTI_W8: hc_gate_rows<OPTI_W8>(a, t0, n, low, mixed); break;
-            case OPTI_W4: hc_gate_rows<OPTI_W4>(a, t0, n, low, mixed); break;
-            case OPTI_F16: hc_gate_rows<OPTI_F16>(a, t0, n, low, mixed); break;
-            default: hc_gate_rows<OPTI_F32>(a, t0, n, low, mixed); break;
+            case VM_W8: hc_gate_rows<VM_W8>(a, t0, n, low, mixed); break;
+            case VM_W4: hc_gate_rows<VM_W4>(a, t0, n, low, mixed); break;
+            case VM_F16: hc_gate_rows<VM_F16>(a, t0, n, low, mixed); break;
+            default: hc_gate_rows<VM_F32>(a, t0, n, low, mixed); break;
         }
         __syncthreads();
         hc_store_mixed(a, t0, n, mixed);
@@ -121,7 +121,7 @@ OPTI_KERNEL __launch_bounds__(HC_BLOCK) void opti_hc_up_mix(const HcUpMixArgs a)
 }
 
 // Grid (ceil(hc·n_embd / HC_BLOCK), T).
-OPTI_KERNEL __launch_bounds__(HC_BLOCK) void opti_hc_inject(const HcInjectArgs a) {
+VM_KERNEL __launch_bounds__(HC_BLOCK) void vm_hc_inject(const HcInjectArgs a) {
     const int32_t t = (int32_t)block_y();
     const int32_t i = (int32_t)global_thread_x();
     const int32_t width = a.hc * a.n_embd;

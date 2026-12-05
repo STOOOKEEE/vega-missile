@@ -3,7 +3,7 @@
 //! Norm gains other than `ssm_norm` already hold `1 + w` (folded by the converter).
 
 use anyhow::{ensure, Context, Result};
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 use super::config::{LayerKind, Qwen35Config};
 use crate::gdn::GdnWeights;

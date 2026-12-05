@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 const SAMPLE: &str = "/Users/armandsechon/dev/ai-lab/refs/ggufhdr/q8_1.gguf";
 const VOCAB_SIZE: usize = 248_320;

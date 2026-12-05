@@ -18,13 +18,13 @@ libloading = "0.8"
 fancy-regex = "0.14"
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
-opti-gguf = { path = "crates/gguf" }
-opti-quant = { path = "crates/quant" }
-opti-tokenizer = { path = "crates/tokenizer" }
-opti-model = { path = "crates/model" }
-opti-hip = { path = "crates/hip" }
-opti-kernels = { path = "crates/kernels" }
-opti-engine = { path = "crates/engine" }
+missile-gguf = { path = "crates/gguf" }
+missile-quant = { path = "crates/quant" }
+missile-tokenizer = { path = "crates/tokenizer" }
+missile-model = { path = "crates/model" }
+missile-hip = { path = "crates/hip" }
+missile-kernels = { path = "crates/kernels" }
+missile-engine = { path = "crates/engine" }
 
 [profile.release]
 opt-level = 3

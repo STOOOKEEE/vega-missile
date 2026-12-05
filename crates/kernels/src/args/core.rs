@@ -3,37 +3,37 @@
 
 use super::{token_grid, Kernel, LaunchDims};
 
-/// Most tokens processed by one step (`OPTI_MAX_T`).
+/// Most tokens processed by one step (`VM_MAX_T`).
 pub const MAX_T: usize = 64;
 /// Most tokens of a step with GDN snapshots, i.e. of a speculative verification
-/// (`OPTI_MAX_SNAPSHOTS`).
+/// (`VM_MAX_SNAPSHOTS`).
 pub const MAX_SNAPSHOTS: usize = 8;
-/// Elements per quantization block (`OPTI_QBLOCK`).
+/// Elements per quantization block (`VM_QBLOCK`).
 pub const QBLOCK: usize = 32;
 
-/// `Mat.format` values (`OPTI_W8` ...).
+/// `Mat.format` values (`VM_W8` ...).
 pub const FORMAT_W8: i32 = 0;
 pub const FORMAT_W4: i32 = 1;
 pub const FORMAT_F16: i32 = 2;
 pub const FORMAT_F32: i32 = 3;
 
-/// Block size of `opti_gemv`, and output rows per block (one wave per row).
+/// Block size of `vm_gemv`, and output rows per block (one wave per row).
 pub const GEMV_BLOCK: u32 = 256;
 pub const GEMV_ROWS_PER_BLOCK: u32 = 4;
-/// Most tokens of an `opti_gemv` step (larger steps use `opti_gemm`).
+/// Most tokens of an `vm_gemv` step (larger steps use `vm_gemm`).
 pub const GEMV_MAX_T: usize = 8;
-/// Block size and output tile (weight rows × tokens) of `opti_gemm`.
+/// Block size and output tile (weight rows × tokens) of `vm_gemm`.
 pub const GEMM_BLOCK: u32 = 256;
 pub const GEMM_TILE_ROWS: usize = 64;
 pub const GEMM_TILE_TOKENS: usize = 64;
 /// Block size of the element-wise generic kernels (quantize, norm, embed, hc mix/inject).
 pub const ELEMENTWISE_BLOCK: u32 = 256;
-/// Block size and selection limits of `opti_argmax` / `opti_topk_logits`.
+/// Block size and selection limits of `vm_argmax` / `vm_topk_logits`.
 pub const TOPK_BLOCK: u32 = 256;
 pub const TOPK_CHUNK: usize = 4096;
 pub const TOPK_MAX_PARTS: usize = 64;
 pub const TOPK_MAX_K: usize = 64;
-/// Limits of `opti_hc_up_mix`: `up.cols`, `hc`, and channels per block.
+/// Limits of `vm_hc_up_mix`: `up.cols`, `hc`, and channels per block.
 pub const HC_MAX_RANK: usize = 384;
 pub const HC_MAX_STREAMS: usize = 4;
 pub const HC_CHANNELS: usize = 32;
@@ -50,7 +50,7 @@ fn per_token_dims(n: i32, tokens: usize) -> LaunchDims {
     ([blocks(n, ELEMENTWISE_BLOCK as usize), token_grid(tokens), 1], ELEMENTWISE_BLOCK_DIMS)
 }
 
-/// Grid of `opti_argmax` / `opti_topk_logits`.
+/// Grid of `vm_argmax` / `vm_topk_logits`.
 fn select_dims(vocab: i32, tokens: usize) -> LaunchDims {
     ([blocks(vocab, TOPK_CHUNK), token_grid(tokens), 1], [TOPK_BLOCK, 1, 1])
 }
@@ -125,7 +125,7 @@ pub struct GemvArgs {
     pub pad: i32,
 }
 
-/// `opti_gemm`: [`GemvArgs`] for W8/W4 weights only (no `xf`), any `T ≤ MAX_T`.
+/// `vm_gemm`: [`GemvArgs`] for W8/W4 weights only (no `xf`), any `T ≤ MAX_T`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct GemmArgs {
@@ -225,7 +225,7 @@ pub struct TopkArgs {
 }
 
 impl Kernel for QuantizeA8Args {
-    const NAME: &'static str = "opti_quantize_a8";
+    const NAME: &'static str = "vm_quantize_a8";
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
     }
@@ -235,14 +235,14 @@ impl Kernel for QuantizeA8Args {
 }
 
 impl Kernel for GemvArgs {
-    const NAME: &'static str = "opti_gemv";
+    const NAME: &'static str = "vm_gemv";
     fn launch_dims(&self) -> LaunchDims {
         ([blocks(self.w.rows, GEMV_ROWS_PER_BLOCK as usize), 1, 1], [GEMV_BLOCK, 1, 1])
     }
 }
 
 impl Kernel for GemmArgs {
-    const NAME: &'static str = "opti_gemm";
+    const NAME: &'static str = "vm_gemm";
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
     }
@@ -253,7 +253,7 @@ impl Kernel for GemmArgs {
 }
 
 impl Kernel for GroupNormQuantArgs {
-    const NAME: &'static str = "opti_group_norm_quant";
+    const NAME: &'static str = "vm_group_norm_quant";
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
     }
@@ -263,7 +263,7 @@ impl Kernel for GroupNormQuantArgs {
 }
 
 impl Kernel for EmbedArgs {
-    const NAME: &'static str = "opti_embed";
+    const NAME: &'static str = "vm_embed";
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
     }
@@ -273,14 +273,14 @@ impl Kernel for EmbedArgs {
 }
 
 impl Kernel for HcUpMixArgs {
-    const NAME: &'static str = "opti_hc_up_mix";
+    const NAME: &'static str = "vm_hc_up_mix";
     fn launch_dims(&self) -> LaunchDims {
         ([blocks(self.n_embd, HC_CHANNELS), 1, 1], ELEMENTWISE_BLOCK_DIMS)
     }
 }
 
 impl Kernel for HcInjectArgs {
-    const NAME: &'static str = "opti_hc_inject";
+    const NAME: &'static str = "vm_hc_inject";
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
     }
@@ -290,7 +290,7 @@ impl Kernel for HcInjectArgs {
 }
 
 impl Kernel for ArgmaxArgs {
-    const NAME: &'static str = "opti_argmax";
+    const NAME: &'static str = "vm_argmax";
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
     }
@@ -300,7 +300,7 @@ impl Kernel for ArgmaxArgs {
 }
 
 impl Kernel for TopkArgs {
-    const NAME: &'static str = "opti_topk_logits";
+    const NAME: &'static str = "vm_topk_logits";
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
     }
@@ -309,7 +309,7 @@ impl Kernel for TopkArgs {
     }
 }
 
-/// Blocks of `opti_argmax` / `opti_topk_logits` along x for a vocabulary.
+/// Blocks of `vm_argmax` / `vm_topk_logits` along x for a vocabulary.
 pub fn topk_parts(vocab: usize) -> usize {
     vocab.div_ceil(TOPK_CHUNK)
 }

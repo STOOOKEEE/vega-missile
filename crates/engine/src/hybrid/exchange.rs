@@ -1,7 +1,7 @@
-//! Buffers of the cross-device sum `opti_allreduce2_inject` (tensor parallelism, 2 GPUs).
+//! Buffers of the cross-device sum `vm_allreduce2_inject` (tensor parallelism, 2 GPUs).
 
 use anyhow::Result;
-use opti_kernels::args::core::MAX_T;
+use missile_kernels::args::core::MAX_T;
 
 use crate::device::{DevBytes, DevF32};
 use crate::gpu::Gpu;

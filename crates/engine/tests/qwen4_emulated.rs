@@ -7,13 +7,13 @@
 mod common;
 
 use common::{check, fixture_in, prompt, CAPACITY, VOCAB};
-use opti_engine::gpu::Gpu;
-use opti_engine::hybrid::engine::{HeadInput, HybridEngine};
-use opti_engine::hybrid::generate::GpuGenerateOptions;
-use opti_gguf::GgufModel;
-use opti_model::qwen4::mtp::{MtpState, Qwen4Mtp};
-use opti_model::qwen4::Qwen4Model;
-use opti_model::sampling::SamplingParams;
+use missile_engine::gpu::Gpu;
+use missile_engine::hybrid::engine::{HeadInput, HybridEngine};
+use missile_engine::hybrid::generate::GpuGenerateOptions;
+use missile_gguf::GgufModel;
+use missile_model::qwen4::mtp::{MtpState, Qwen4Mtp};
+use missile_model::qwen4::Qwen4Model;
+use missile_model::sampling::SamplingParams;
 
 /// CPU reference logits after each token.
 fn reference(gguf: &GgufModel, ids: &[u32]) -> Vec<Vec<f32>> {

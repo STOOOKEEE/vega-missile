@@ -1,1 +1,1 @@
-Textes de référence pour `opti score` (NLL moyen en forçant les tokens) : une solution de code et une solution de maths au format chat Qwen, avec raisonnement. Servent à comparer quantisations, boucle (`--loop`) et variantes du modèle sur exactement les mêmes tokens.
+Textes de référence pour `missile score` (NLL moyen en forçant les tokens) : une solution de code et une solution de maths au format chat Qwen, avec raisonnement. Servent à comparer quantisations, boucle (`--loop`) et variantes du modèle sur exactement les mêmes tokens.

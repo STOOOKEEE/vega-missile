@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
-use opti_hip::{DeviceBuffer, Function, GraphExec, Module, Stream};
-use opti_kernels::args::Kernel;
+use missile_hip::{DeviceBuffer, Function, GraphExec, Module, Stream};
+use missile_kernels::args::Kernel;
 
 /// Alignment of emulated device allocations (largest vector load of the kernels).
 #[cfg(feature = "emu")]
@@ -67,10 +67,10 @@ pub struct Gpu {
 impl Gpu {
     /// Opens HIP device `index` and loads every kernel of the embedded gfx906 code object.
     pub fn hip(index: usize) -> Result<Self> {
-        let code = opti_kernels::CODE_OBJECT.context("this build has no gfx906 code object (no AMDGPU clang found)")?;
-        opti_hip::set_device(index)?;
+        let code = missile_kernels::CODE_OBJECT.context("this build has no gfx906 code object (no AMDGPU clang found)")?;
+        missile_hip::set_device(index)?;
         let module = Module::load(index, code)?;
-        let functions = opti_kernels::kernel_names()
+        let functions = missile_kernels::kernel_names()
             .iter()
             .map(|&name| Ok((name, module.function(name)?)))
             .collect::<Result<HashMap<_, _>>>()?;
@@ -194,7 +194,7 @@ impl Gpu {
                 f.launch(grid, block, 0, stream, args)
             }
             #[cfg(feature = "emu")]
-            Backend::Emu => opti_kernels::emu::launch_on(self.index, K::NAME, grid, block, args),
+            Backend::Emu => missile_kernels::emu::launch_on(self.index, K::NAME, grid, block, args),
         }
     }
 

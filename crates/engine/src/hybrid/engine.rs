@@ -2,12 +2,12 @@
 //! cross-device exchange, logits and speculative rollback.
 
 use anyhow::{ensure, Context, Result};
-use opti_gguf::GgufModel;
-use opti_kernels::args::core::{StepInfo, MAX_SNAPSHOTS, MAX_T};
-use opti_model::qwen4::config::PleConfig;
-use opti_model::qwen4::loop_adapter::LoopAdapter;
-use opti_model::qwen4::ple::{gather, TokenWindow};
-use opti_model::tensor::Matrix;
+use missile_gguf::GgufModel;
+use missile_kernels::args::core::{StepInfo, MAX_SNAPSHOTS, MAX_T};
+use missile_model::qwen4::config::PleConfig;
+use missile_model::qwen4::loop_adapter::LoopAdapter;
+use missile_model::qwen4::ple::{gather, TokenWindow};
+use missile_model::tensor::Matrix;
 
 use super::exchange::Exchange;
 use super::mtp::MTP_TOKENS_PER_CALL;
@@ -249,7 +249,7 @@ impl<'g> HybridEngine<'g> {
         if let [only] = self.shards.as_slice() {
             return only.argmax(self.last_step)?.into_iter().map(|i| u32::try_from(i).context("argmax id")).collect();
         }
-        Ok(self.logits()?.iter().map(|l| opti_model::ops::argmax(l) as u32).collect())
+        Ok(self.logits()?.iter().map(|l| missile_model::ops::argmax(l) as u32).collect())
     }
 
     /// The best candidates (token, logit) after each token of the last step, best first.
@@ -320,7 +320,7 @@ fn link(shards: &mut [ShardRunner], n_embd: usize) -> Result<()> {
     if !shards[0].gpu.is_emulated() {
         let (a, b) = (shards[0].gpu.index, shards[1].gpu.index);
         ensure!(
-            opti_hip::enable_peer_access(a, b)?,
+            missile_hip::enable_peer_access(a, b)?,
             "GPU {a} cannot write to GPU {b}: enable peer access (on X99, MMIOH base below 16 TiB, see docs/RESEARCH.md)"
         );
     }

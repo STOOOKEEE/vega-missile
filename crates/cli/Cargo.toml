@@ -1,22 +1,22 @@
 [package]
-name = "opti-cli"
+name = "missile-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "opti"
+name = "missile"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
-opti-gguf = { workspace = true }
-opti-quant = { workspace = true }
-opti-tokenizer = { workspace = true }
-opti-model = { workspace = true }
-opti-engine = { workspace = true }
+missile-gguf = { workspace = true }
+missile-quant = { workspace = true }
+missile-tokenizer = { workspace = true }
+missile-model = { workspace = true }
+missile-engine = { workspace = true }
 
 [features]
 # `--emulate`: run the GPU engine on the CPU kernel emulator (debugging without a MI50).
-emu = ["opti-engine/emu"]
+emu = ["missile-engine/emu"]

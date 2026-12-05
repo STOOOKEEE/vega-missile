@@ -2,8 +2,8 @@
 //! sequences themselves are in `blocks.rs`.
 
 use anyhow::{ensure, Context, Result};
-use opti_kernels::args::core::{EmbedArgs, GroupNormQuantArgs, HcInjectArgs, StepInfo, GEMV_MAX_T, MAX_SNAPSHOTS, MAX_T, TOPK_MAX_K};
-use opti_model::rope::Rope;
+use missile_kernels::args::core::{EmbedArgs, GroupNormQuantArgs, HcInjectArgs, StepInfo, GEMV_MAX_T, MAX_SNAPSHOTS, MAX_T, TOPK_MAX_K};
+use missile_model::rope::Rope;
 
 use super::blocks::{Act, Ctx};
 use super::buffers::{ple_ring, Activations, Dims, LayerMemory};

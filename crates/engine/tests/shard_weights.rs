@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use opti_engine::arch::ArchDims;
-use opti_engine::hybrid::weights::{FfnMats, MixerMats, ReadMats, ShardWeights};
-use opti_engine::placement::Shard;
-use opti_gguf::GgufModel;
+use missile_engine::arch::ArchDims;
+use missile_engine::hybrid::weights::{FfnMats, MixerMats, ReadMats, ShardWeights};
+use missile_engine::placement::Shard;
+use missile_gguf::GgufModel;
 
 fn fixture(relative: &str) -> Option<PathBuf> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(relative);
@@ -46,7 +46,7 @@ fn tiny_qwen35_loads_as_one_shard() {
     let FfnMats::Dense(ffn) = &w.layers[0].ffn else { panic!("Qwen3.5 layers are dense") };
     assert_eq!(ffn.local_width, arch.ffn);
     assert!(matches!(w.head_read, ReadMats::Norm(_)));
-    let attention = arch.layers.iter().position(|&m| m == opti_engine::arch::Mixer::Attention).expect("an attention layer");
+    let attention = arch.layers.iter().position(|&m| m == missile_engine::arch::Mixer::Attention).expect("an attention layer");
     let MixerMats::Attention(at) = &w.layers[attention].mixer else { panic!("layer {attention} is attention") };
     assert!(at.indexer.is_none());
 }

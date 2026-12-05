@@ -10,22 +10,22 @@
 use super::core::{Mat, StepInfo, A8, MAX_T};
 use super::{token_grid, Kernel, LaunchDims};
 
-/// Threads of `opti_moe_route` (one wave per token, grid `T`).
+/// Threads of `vm_moe_route` (one wave per token, grid `T`).
 pub const MOE_ROUTE_BLOCK: u32 = 64;
 /// Router logits held per lane.
 pub const MOE_ROUTE_SLOTS: usize = 8;
-/// Largest expert count `opti_moe_route` supports.
+/// Largest expert count `vm_moe_route` supports.
 pub const MOE_MAX_EXPERTS: usize = MOE_ROUTE_SLOTS * MOE_ROUTE_BLOCK as usize;
-/// Threads of `opti_moe_gate_up`; grid `(h_stride / MOE_GATE_UP_ROWS, k + 1)`.
+/// Threads of `vm_moe_gate_up`; grid `(h_stride / MOE_GATE_UP_ROWS, k + 1)`.
 pub const MOE_GATE_UP_BLOCK: u32 = 256;
-/// Rows of `h` per `opti_moe_gate_up` block; `h_stride` is a multiple of it.
+/// Rows of `h` per `vm_moe_gate_up` block; `h_stride` is a multiple of it.
 pub const MOE_GATE_UP_ROWS: usize = 64;
-/// Threads of `opti_moe_down`; grid `ceil(n_embd / MOE_DOWN_ROWS)`.
+/// Threads of `vm_moe_down`; grid `ceil(n_embd / MOE_DOWN_ROWS)`.
 pub const MOE_DOWN_BLOCK: u32 = 256;
-/// Output rows per `opti_moe_down` block (one wave each).
+/// Output rows per `vm_moe_down` block (one wave each).
 pub const MOE_DOWN_ROWS: usize = MOE_DOWN_BLOCK as usize / 64;
 
-/// Threads of `opti_ple_mix`; grid = `hc` (one block per stream).
+/// Threads of `vm_ple_mix`; grid = `hc` (one block per stream).
 pub const PLE_MIX_BLOCK: u32 = 256;
 pub const PLE_CONV_TAPS: usize = 4;
 pub const PLE_DILATION: usize = 3;
@@ -33,10 +33,10 @@ pub const PLE_DILATION: usize = 3;
 /// written by a rolled-back speculative step never alias the history a later step reads.
 pub const PLE_RING_ROWS: usize = (PLE_CONV_TAPS - 1) * PLE_DILATION + MAX_T;
 
-/// Threads of `opti_allreduce2{,_inject}`; grid = `link.blocks` (number of flags).
+/// Threads of `vm_allreduce2{,_inject}`; grid = `link.blocks` (number of flags).
 pub const ALLREDUCE2_BLOCK: u32 = 256;
 
-/// `h_stride` of `opti_moe_gate_up` / `opti_moe_down`: the wider of the routed and shared
+/// `h_stride` of `vm_moe_gate_up` / `vm_moe_down`: the wider of the routed and shared
 /// local FFN widths, rounded up to [`MOE_GATE_UP_ROWS`] (512 for F = 512, 256 for the
 /// 256 local rows of 2-GPU TP).
 pub fn moe_h_stride(expert_ffn: usize, shared_ffn: usize) -> usize {
@@ -70,7 +70,7 @@ pub struct MoeRouteArgs {
 }
 
 impl Kernel for MoeRouteArgs {
-    const NAME: &'static str = "opti_moe_route";
+    const NAME: &'static str = "vm_moe_route";
 
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
@@ -105,7 +105,7 @@ pub struct MoeGateUpArgs {
 }
 
 impl Kernel for MoeGateUpArgs {
-    const NAME: &'static str = "opti_moe_gate_up";
+    const NAME: &'static str = "vm_moe_gate_up";
 
     fn launch_dims(&self) -> LaunchDims {
         dims([count(self.h_stride) / MOE_GATE_UP_ROWS, count(self.k) + 1, 1], MOE_GATE_UP_BLOCK)
@@ -131,7 +131,7 @@ pub struct MoeDownArgs {
 }
 
 impl Kernel for MoeDownArgs {
-    const NAME: &'static str = "opti_moe_down";
+    const NAME: &'static str = "vm_moe_down";
 
     fn launch_dims(&self) -> LaunchDims {
         dims([count(self.down.rows).div_ceil(MOE_DOWN_ROWS), 1, 1], MOE_DOWN_BLOCK)
@@ -160,20 +160,20 @@ pub struct PleMixArgs {
 }
 
 impl Kernel for PleMixArgs {
-    const NAME: &'static str = "opti_ple_mix";
+    const NAME: &'static str = "vm_ple_mix";
 
     fn launch_dims(&self) -> LaunchDims {
         dims([count(self.hc), 1, 1], PLE_MIX_BLOCK)
     }
 }
 
-/// Exchange buffers of one card for `opti_allreduce2{,_inject}`.
+/// Exchange buffers of one card for `vm_allreduce2{,_inject}`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AllReduce2Link {
-    /// Peer's receive buffer `[2][OPTI_MAX_T][n]`.
+    /// Peer's receive buffer `[2][VM_MAX_T][n]`.
     pub peer_recv: *mut f32,
-    /// Own receive buffer `[2][OPTI_MAX_T][n]`.
+    /// Own receive buffer `[2][VM_MAX_T][n]`.
     pub recv: *const f32,
     /// Peer's flags `[blocks]`.
     pub peer_flags: *mut u32,
@@ -202,7 +202,7 @@ pub struct AllReduce2Args {
 }
 
 impl Kernel for AllReduce2Args {
-    const NAME: &'static str = "opti_allreduce2";
+    const NAME: &'static str = "vm_allreduce2";
 
     fn launch_dims(&self) -> LaunchDims {
         dims([count(self.link.blocks), 1, 1], ALLREDUCE2_BLOCK)
@@ -224,7 +224,7 @@ pub struct AllReduce2InjectArgs {
 }
 
 impl Kernel for AllReduce2InjectArgs {
-    const NAME: &'static str = "opti_allreduce2_inject";
+    const NAME: &'static str = "vm_allreduce2_inject";
 
     fn launch_dims(&self) -> LaunchDims {
         dims([count(self.link.blocks), 1, 1], ALLREDUCE2_BLOCK)

@@ -2,8 +2,8 @@
 //! "needles" (secret codes) at 10 %, 50 % and 90 % of its depth, then a question asking for the
 //! three codes and a small product (the model must still reason at the end of the context).
 
-use opti_model::sampling::Rng;
-use opti_tokenizer::Tokenizer;
+use missile_model::sampling::Rng;
+use missile_tokenizer::Tokenizer;
 
 const SUBJECTS: &[&str] = &["The old farmer", "A young engineer", "The tired captain", "Our neighbour", "The quiet student", "A travelling merchant", "The village baker", "An elderly painter"];
 const VERBS: &[&str] = &["carried", "repaired", "described", "sold", "painted", "measured", "forgot", "borrowed"];
@@ -103,7 +103,7 @@ mod tests {
             println!("skipping: {} missing (scripts/make_tiny_qwen4.py)", path.display());
             return None;
         }
-        Some(Tokenizer::from_gguf(&opti_gguf::GgufModel::open_single(&path).expect("open")).expect("tokenizer"))
+        Some(Tokenizer::from_gguf(&missile_gguf::GgufModel::open_single(&path).expect("open")).expect("tokenizer"))
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub(crate) fn blocks<'a>(
 
 #[cfg(test)]
 mod tests {
-    use opti_gguf::GgmlType;
+    use missile_gguf::GgmlType;
 
     use super::{iq4, k_quants, legacy, mxfp4};
 

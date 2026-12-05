@@ -1,21 +1,21 @@
-//! `opti generate`: the f32 CPU reference (correctness check, MTP and lookup acceptance).
+//! `missile generate`: the f32 CPU reference (correctness check, MTP and lookup acceptance).
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
-use opti_gguf::GgufModel;
-use opti_model::generate::{generate, CausalModel, DraftHead, Drafter, GenerateOptions, GenerationStats, HybridDrafter, MtpDrafter};
-use opti_model::lookup::PromptLookup;
-use opti_model::qwen35::mtp::Qwen35Mtp;
-use opti_model::qwen35::Qwen35Model;
-use opti_model::qwen4::loop_adapter::LoopAdapter;
-use opti_model::qwen4::looped::LoopedQwen4;
-use opti_model::qwen4::mtp::Qwen4Mtp;
-use opti_model::qwen4::Qwen4Model;
-use opti_model::sampling::SamplingParams;
-use opti_tokenizer::Tokenizer;
+use missile_gguf::GgufModel;
+use missile_model::generate::{generate, CausalModel, DraftHead, Drafter, GenerateOptions, GenerationStats, HybridDrafter, MtpDrafter};
+use missile_model::lookup::PromptLookup;
+use missile_model::qwen35::mtp::Qwen35Mtp;
+use missile_model::qwen35::Qwen35Model;
+use missile_model::qwen4::loop_adapter::LoopAdapter;
+use missile_model::qwen4::looped::LoopedQwen4;
+use missile_model::qwen4::mtp::Qwen4Mtp;
+use missile_model::qwen4::Qwen4Model;
+use missile_model::sampling::SamplingParams;
+use missile_tokenizer::Tokenizer;
 
 use crate::chat;
 
@@ -66,7 +66,7 @@ pub fn run(args: &GenerateArgs) -> Result<()> {
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let mtp_file = args.mtp.as_ref().map(GgufModel::open).transpose()?;
     match gguf.architecture()? {
-        opti_model::qwen4::config::ARCH => {
+        missile_model::qwen4::config::ARCH => {
             let model = Qwen4Model::load(&gguf)?;
             let head = mtp_file.as_ref().map(|f| Qwen4Mtp::load(f, &model)).transpose()?;
             let adapter = args.loop_adapter.as_ref().map(|dir| LoopAdapter::load(dir, model.cfg.rms_eps)).transpose()?;
@@ -79,7 +79,7 @@ pub fn run(args: &GenerateArgs) -> Result<()> {
                 None => run_model(&model, head.as_ref(), &tokenizer, args),
             }
         }
-        opti_model::qwen35::config::ARCH => {
+        missile_model::qwen35::config::ARCH => {
             ensure!(args.loop_adapter.is_none(), "--loop needs a Qwen4 model");
             let model = Qwen35Model::load(&gguf)?;
             let head = mtp_file.as_ref().map(|f| Qwen35Mtp::load(f, &model)).transpose()?;

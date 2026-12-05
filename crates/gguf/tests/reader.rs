@@ -3,7 +3,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::GgufWriter;
-use opti_gguf::{GgmlType, GgufModel, MetaValue};
+use missile_gguf::{GgmlType, GgufModel, MetaValue};
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);

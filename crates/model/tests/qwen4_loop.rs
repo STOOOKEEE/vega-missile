@@ -4,11 +4,11 @@
 mod common;
 
 use common::{fixture_dir, read_npy};
-use opti_gguf::GgufModel;
-use opti_model::generate::{greedy, CausalModel};
-use opti_model::qwen4::loop_adapter::{CrossPassMixer, LoopAdapter, LoopConfig, LowRank, PassGates, WorkspaceEntry};
-use opti_model::qwen4::looped::LoopedQwen4;
-use opti_model::qwen4::Qwen4Model;
+use missile_gguf::GgufModel;
+use missile_model::generate::{greedy, CausalModel};
+use missile_model::qwen4::loop_adapter::{CrossPassMixer, LoopAdapter, LoopConfig, LowRank, PassGates, WorkspaceEntry};
+use missile_model::qwen4::looped::LoopedQwen4;
+use missile_model::qwen4::Qwen4Model;
 
 /// The vLLM modules compute in f32 with another summation order: relative error bound.
 const BRIDGE_REL_TOL: f32 = 1e-4;

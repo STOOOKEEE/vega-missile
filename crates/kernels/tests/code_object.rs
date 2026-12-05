@@ -2,11 +2,11 @@
 
 use std::mem::size_of;
 
-use opti_kernels::elf::{amdgpu_mach, kernel_names as elf_kernel_names, EF_AMDGPU_MACH_GFX906};
-use opti_kernels::{kernel_names, SmokeAxpyArgs, CODE_OBJECT};
+use missile_kernels::elf::{amdgpu_mach, kernel_names as elf_kernel_names, EF_AMDGPU_MACH_GFX906};
+use missile_kernels::{kernel_names, SmokeAxpyArgs, CODE_OBJECT};
 
 const ELF_MAGIC: &[u8] = b"\x7fELF";
-const SMOKE_KERNEL: &str = "opti_smoke_axpy";
+const SMOKE_KERNEL: &str = "vm_smoke_axpy";
 /// Parts of the target id recorded in the AMDGPU metadata note
 /// (`amdgcn-amd-amdhsa-unknown-gfx906` or `amdgcn-amd-amdhsa--gfx906` depending on clang).
 const TARGET_TRIPLE: &[u8] = b"amdgcn-amd-amdhsa-";

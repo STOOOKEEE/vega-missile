@@ -1,16 +1,16 @@
-//! Emulated MoE kernels (route → gate_up → down) against opti_model::qwen4::moe.
+//! Emulated MoE kernels (route → gate_up → down) against missile_model::qwen4::moe.
 
 mod moe_ple_util;
 
-use opti_kernels::args::moe_ple::{moe_h_stride, MoeDownArgs, MoeGateUpArgs, MoeRouteArgs};
-use opti_kernels::emu;
-use opti_model::gdn::OutputGate;
-use opti_model::ops::{dot, sigmoid, silu};
-use opti_model::qwen4::config::LayerKind;
-use opti_model::qwen4::moe;
-use opti_model::qwen4::weights::MoeWeights;
-use opti_model::tensor::{ExpertMatrix, Matrix};
-use opti_model::qwen4::Qwen4Config;
+use missile_kernels::args::moe_ple::{moe_h_stride, MoeDownArgs, MoeGateUpArgs, MoeRouteArgs};
+use missile_kernels::emu;
+use missile_model::gdn::OutputGate;
+use missile_model::ops::{dot, sigmoid, silu};
+use missile_model::qwen4::config::LayerKind;
+use missile_model::qwen4::moe;
+use missile_model::qwen4::weights::MoeWeights;
+use missile_model::tensor::{ExpertMatrix, Matrix};
+use missile_model::qwen4::Qwen4Config;
 
 use moe_ple_util::{assert_close, f32_bytes, f32_matrix, step_info, HostA8, Rng, W4Weights, W8Weights};
 

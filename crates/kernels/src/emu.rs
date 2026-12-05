@@ -17,7 +17,7 @@ const ERROR_CAPACITY: usize = 512;
 const LAUNCH_OK: i32 = 0;
 
 extern "C" {
-    fn opti_emu_launch(
+    fn vm_emu_launch(
         device: u32,
         name: *const c_char,
         grid: *const u32,
@@ -67,7 +67,7 @@ pub fn launch_on<A: Copy>(
     // bytes and the launcher checks that size against the kernel's argument struct. The
     // pointers inside `args` are the caller's responsibility, as for a real launch.
     let status = unsafe {
-        opti_emu_launch(
+        vm_emu_launch(
             device,
             c_name.as_ptr(),
             grid.as_ptr(),

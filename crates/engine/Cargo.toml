@@ -1,5 +1,5 @@
 [package]
-name = "opti-engine"
+name = "missile-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,15 +8,15 @@ license.workspace = true
 anyhow = { workspace = true }
 half = { workspace = true }
 rayon = { workspace = true }
-opti-gguf = { workspace = true }
-opti-quant = { workspace = true }
-opti-model = { workspace = true }
-opti-hip = { workspace = true }
-opti-kernels = { workspace = true }
+missile-gguf = { workspace = true }
+missile-quant = { workspace = true }
+missile-model = { workspace = true }
+missile-hip = { workspace = true }
+missile-kernels = { workspace = true }
 
 [features]
 # Runs the kernels on the CPU emulator (tests without an AMD GPU).
-emu = ["opti-kernels/emu"]
+emu = ["missile-kernels/emu"]
 
 [dev-dependencies]
-opti-engine = { path = ".", features = ["emu"] }
+missile-engine = { path = ".", features = ["emu"] }

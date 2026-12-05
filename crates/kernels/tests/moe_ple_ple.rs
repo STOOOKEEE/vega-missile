@@ -1,13 +1,13 @@
-//! Emulated `opti_ple_mix` against opti_model::qwen4::ple::apply over consecutive tokens.
+//! Emulated `vm_ple_mix` against missile_model::qwen4::ple::apply over consecutive tokens.
 
 mod moe_ple_util;
 
-use opti_kernels::args::core::MAX_T;
-use opti_kernels::args::moe_ple::{PleMixArgs, PLE_CONV_TAPS, PLE_DILATION, PLE_RING_ROWS};
-use opti_kernels::emu;
-use opti_model::qwen4::config::PleConfig;
-use opti_model::qwen4::ple::{self, PleState, TokenWindow};
-use opti_model::qwen4::weights::PleWeights;
+use missile_kernels::args::core::MAX_T;
+use missile_kernels::args::moe_ple::{PleMixArgs, PLE_CONV_TAPS, PLE_DILATION, PLE_RING_ROWS};
+use missile_kernels::emu;
+use missile_model::qwen4::config::PleConfig;
+use missile_model::qwen4::ple::{self, PleState, TokenWindow};
+use missile_model::qwen4::weights::PleWeights;
 
 use moe_ple_util::{assert_close, f32_bytes, f32_matrix, step_info, Rng};
 

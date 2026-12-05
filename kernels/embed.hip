@@ -1,10 +1,10 @@
-// opti_embed: embedding rows of the step's tokens, copied into the hc residual streams.
-#include "include/opti.h"
+// vm_embed: embedding rows of the step's tokens, copied into the hc residual streams.
+#include "include/vm.h"
 
 #define EMBED_BLOCK 256
 
 // Grid (ceil(n_embd / EMBED_BLOCK), T).
-OPTI_KERNEL __launch_bounds__(EMBED_BLOCK) void opti_embed(const EmbedArgs a) {
+VM_KERNEL __launch_bounds__(EMBED_BLOCK) void vm_embed(const EmbedArgs a) {
     const int32_t t = (int32_t)block_y();
     const int32_t c = (int32_t)global_thread_x();
     if (t >= a.step->n_tokens || c >= a.n_embd) return;

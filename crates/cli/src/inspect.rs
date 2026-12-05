@@ -1,11 +1,11 @@
-//! `opti inspect`: what a GGUF holds and how many bytes one decoded token reads.
+//! `missile inspect`: what a GGUF holds and how many bytes one decoded token reads.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Result;
-use opti_gguf::{GgufModel, TensorInfo};
-use opti_model::qwen4::Qwen4Config;
+use missile_gguf::{GgufModel, TensorInfo};
+use missile_model::qwen4::Qwen4Config;
 
 const GIB: f64 = (1u64 << 30) as f64;
 /// Effective HBM bandwidth of one MI50 measured by others (docs/RESEARCH.md).
@@ -36,7 +36,7 @@ pub fn run(path: &Path) -> Result<()> {
     println!("architecture: {}", gguf.architecture()?);
     let cfg = Qwen4Config::from_gguf(&gguf).ok();
     if let Some(c) = &cfg {
-        let sparse = c.layers.iter().take(c.n_layer).filter(|k| matches!(k, opti_model::qwen4::config::LayerKind::Sparse)).count();
+        let sparse = c.layers.iter().take(c.n_layer).filter(|k| matches!(k, missile_model::qwen4::config::LayerKind::Sparse)).count();
         println!(
             "layers {} ({} GDN + {sparse} QSA), width {}, experts {} (top {}), hc {}, vocab {}",
             c.n_layer,

@@ -1,7 +1,7 @@
 //! Runtime tests. Those needing a GPU skip (with a printed reason) when HIP is unavailable.
 
 use anyhow::Result;
-use opti_hip::{
+use missile_hip::{
     device_attribute, device_count, hip, DeviceAttribute, DeviceBuffer, Event, PinnedHost, Stream,
 };
 

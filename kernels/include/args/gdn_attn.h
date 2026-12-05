@@ -1,5 +1,5 @@
 // Argument structs of the gdn_attn kernels (mirrored in crates/kernels/src/args/gdn_attn.rs).
-// Requires StepInfo (args/core.h, included first by opti_args.h).
+// Requires StepInfo (args/core.h, included first by vm_args.h).
 #pragma once
 
 // ---------------------------------------------------------------------------------------
@@ -8,7 +8,7 @@
 #define GDN_GATE_SIGMOID 0
 #define GDN_GATE_SILU 1
 
-// opti_gdn_step: grid v_heads blocks x GDN_BLOCK threads. Limits: k_dim <= 128, v_dim <= 128,
+// vm_gdn_step: grid v_heads blocks x GDN_BLOCK threads. Limits: k_dim <= 128, v_dim <= 128,
 // k_dim a multiple of 16; the A8 output needs v_dim a multiple of 32.
 struct GdnStepArgs {
     const StepInfo* step;
@@ -20,7 +20,7 @@ struct GdnStepArgs {
     float* conv_ring;        // [conv_slots][C], position p in slot p % conv_slots
     float* state;            // [Hv][Dk][Dv]
     float* snapshots;        // [T][Hv][Dk][Dv] state after each token, or null; only for
-                             // T <= OPTI_MAX_SNAPSHOTS (later tokens are not written)
+                             // T <= VM_MAX_SNAPSHOTS (later tokens are not written)
     float* out;              // [T][Hv*Dv]
     A8 out_a8;               // A8 of out (q null: not written)
     int32_t proj_stride;
@@ -29,18 +29,18 @@ struct GdnStepArgs {
     int32_t k_dim;
     int32_t v_dim;
     int32_t conv_kernel;
-    int32_t conv_slots;      // >= conv_kernel - 1 + OPTI_MAX_T: the slots a rolled-back step
+    int32_t conv_slots;      // >= conv_kernel - 1 + VM_MAX_T: the slots a rolled-back step
                              // wrote never alias the history the next step reads
     int32_t gate;            // GDN_GATE_SIGMOID or GDN_GATE_SILU
     float rms_eps;
     int32_t pad0;
 };
-static_assert(sizeof(GdnStepArgs) == 144, "keep in sync with opti_kernels::GdnStepArgs");
+static_assert(sizeof(GdnStepArgs) == 144, "keep in sync with missile_kernels::GdnStepArgs");
 
 // ---------------------------------------------------------------------------------------
 // Attention (QSA)
 // ---------------------------------------------------------------------------------------
-// opti_attn_prep: grid (n_head + 2 * n_head_kv, T) x ATTN_PREP_BLOCK threads.
+// vm_attn_prep: grid (n_head + 2 * n_head_kv, T) x ATTN_PREP_BLOCK threads.
 // Limits: head_dim <= 256, rope_dim <= head_dim, rope_dim even.
 struct AttnPrepArgs {
     const StepInfo* step;
@@ -58,9 +58,9 @@ struct AttnPrepArgs {
     int32_t rope_dim;
     float rms_eps;
 };
-static_assert(sizeof(AttnPrepArgs) == 88, "keep in sync with opti_kernels::AttnPrepArgs");
+static_assert(sizeof(AttnPrepArgs) == 88, "keep in sync with missile_kernels::AttnPrepArgs");
 
-// opti_qsa_index: grid ceil(max_blocks / QSA_TILE_BLOCKS) x QSA_INDEX_BLOCK threads.
+// vm_qsa_index: grid ceil(max_blocks / QSA_TILE_BLOCKS) x QSA_INDEX_BLOCK threads.
 // Limits: dim <= 128 and a multiple of 16, n_heads <= 8, n_heads * dim <= 512.
 struct QsaIndexArgs {
     const StepInfo* step;
@@ -80,14 +80,14 @@ struct QsaIndexArgs {
     int32_t block_budget;        // budget / ratio
     int32_t max_blocks;          // capacity / ratio
     float rms_eps;
-    // Rows of `raw`, at least ratio - 1 + OPTI_MAX_T: a block only reads the raw keys of its own
+    // Rows of `raw`, at least ratio - 1 + VM_MAX_T: a block only reads the raw keys of its own
     // slots, so a step (or a rolled-back one) never overwrites a row still to be read.
     int32_t raw_rows;
     int32_t pad;
 };
-static_assert(sizeof(QsaIndexArgs) == 112, "keep in sync with opti_kernels::QsaIndexArgs");
+static_assert(sizeof(QsaIndexArgs) == 112, "keep in sync with missile_kernels::QsaIndexArgs");
 
-// opti_qsa_select: grid T x QSA_SELECT_BLOCK threads. Exact top-k by radix select:
+// vm_qsa_select: grid T x QSA_SELECT_BLOCK threads. Exact top-k by radix select:
 // any number of blocks below 2^31 (only the scores buffer bounds it).
 struct QsaSelectArgs {
     const StepInfo* step;
@@ -99,9 +99,9 @@ struct QsaSelectArgs {
     int32_t max_blocks;
     int32_t sel_stride;          // >= block_budget * ratio + ratio
 };
-static_assert(sizeof(QsaSelectArgs) == 48, "keep in sync with opti_kernels::QsaSelectArgs");
+static_assert(sizeof(QsaSelectArgs) == 48, "keep in sync with missile_kernels::QsaSelectArgs");
 
-// opti_attn_decode: grid (n_head_kv * n_split, T) x ATTN_DECODE_BLOCK threads.
+// vm_attn_decode: grid (n_head_kv * n_split, T) x ATTN_DECODE_BLOCK threads.
 // Limits: head_dim <= 256 and a multiple of 16, n_head / n_head_kv <= 8.
 struct AttnDecodeArgs {
     const StepInfo* step;
@@ -118,9 +118,9 @@ struct AttnDecodeArgs {
     int32_t n_split;
     int32_t pad0;
 };
-static_assert(sizeof(AttnDecodeArgs) == 80, "keep in sync with opti_kernels::AttnDecodeArgs");
+static_assert(sizeof(AttnDecodeArgs) == 80, "keep in sync with missile_kernels::AttnDecodeArgs");
 
-// opti_attn_merge: grid (ceil(n_head * head_dim / ATTN_MERGE_BLOCK), T) x
+// vm_attn_merge: grid (ceil(n_head * head_dim / ATTN_MERGE_BLOCK), T) x
 // ATTN_MERGE_BLOCK threads. The A8 output needs head_dim a multiple of 32.
 struct AttnMergeArgs {
     const StepInfo* step;
@@ -133,4 +133,4 @@ struct AttnMergeArgs {
     int32_t head_dim;
     int32_t n_split;
 };
-static_assert(sizeof(AttnMergeArgs) == 72, "keep in sync with opti_kernels::AttnMergeArgs");
+static_assert(sizeof(AttnMergeArgs) == 72, "keep in sync with missile_kernels::AttnMergeArgs");

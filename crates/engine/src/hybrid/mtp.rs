@@ -1,7 +1,7 @@
 //! Device buffers of the MTP head on one shard.
 
 use anyhow::Result;
-use opti_kernels::args::core::{StepInfo, GEMV_MAX_T};
+use missile_kernels::args::core::{StepInfo, GEMV_MAX_T};
 
 use super::buffers::LayerMemory;
 use super::upload::DevMtp;

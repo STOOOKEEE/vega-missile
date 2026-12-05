@@ -20,4 +20,4 @@ struct LoopMixArgs {
     float eps;
     int32_t pad;
 };
-static_assert(sizeof(LoopMixArgs) == 80, "keep in sync with opti_kernels::args::loop_mix::LoopMixArgs");
+static_assert(sizeof(LoopMixArgs) == 80, "keep in sync with missile_kernels::args::loop_mix::LoopMixArgs");

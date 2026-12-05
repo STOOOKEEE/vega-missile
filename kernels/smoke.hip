@@ -1,10 +1,10 @@
 // Pipeline smoke test: y = a*x + y, plus per-wave sums of y and of int8 dot products.
 // Proves that the header, the build and the by-value argument launch path all work.
-#include "include/opti.h"
+#include "include/vm.h"
 
 #define SMOKE_AXPY_BLOCK 256
 
-// Mirrored by `opti_kernels::SmokeAxpyArgs`.
+// Mirrored by `missile_kernels::SmokeAxpyArgs`.
 struct SmokeAxpyArgs {
     const float* x;
     float* y;
@@ -15,11 +15,11 @@ struct SmokeAxpyArgs {
     float a;
     uint32_t n;
 };
-static_assert(sizeof(SmokeAxpyArgs) == 56, "keep in sync with opti_kernels::SmokeAxpyArgs");
+static_assert(sizeof(SmokeAxpyArgs) == 56, "keep in sync with missile_kernels::SmokeAxpyArgs");
 
 // Launch with blockDim.x == SMOKE_AXPY_BLOCK and ceil(n / SMOKE_AXPY_BLOCK) blocks;
 // every lane stays active so the DPP reductions see full waves.
-OPTI_KERNEL __launch_bounds__(SMOKE_AXPY_BLOCK) void opti_smoke_axpy(SmokeAxpyArgs args) {
+VM_KERNEL __launch_bounds__(SMOKE_AXPY_BLOCK) void vm_smoke_axpy(SmokeAxpyArgs args) {
     const uint32_t i = global_thread_x();
     float y = 0.0f;
     int32_t dot = 0;
@@ -31,7 +31,7 @@ OPTI_KERNEL __launch_bounds__(SMOKE_AXPY_BLOCK) void opti_smoke_axpy(SmokeAxpyAr
     const float y_sum = wave_sum(y);
     const int32_t dot_sum = wave_sum(dot);
     if (lane_id() == 0) {
-        const uint32_t wave = i / OPTI_WAVE_SIZE;
+        const uint32_t wave = i / VM_WAVE_SIZE;
         args.wave_sums[wave] = y_sum;
         args.wave_dots[wave] = dot_sum;
     }

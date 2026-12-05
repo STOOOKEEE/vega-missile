@@ -1,7 +1,7 @@
 //! Tensor views of a `qwen4exp` GGUF, fused (llama.cpp) or separate (llmx) layouts.
 
 use anyhow::{Context, Result};
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 use super::config::{LayerKind, Qwen4Config};
 use crate::gdn::GdnWeights;

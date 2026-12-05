@@ -1,24 +1,24 @@
-//! The QSA attention pipeline (`opti_attn_prep` → `opti_qsa_index` → `opti_qsa_select` →
-//! `opti_attn_decode` → `opti_attn_merge`) in CPU emulation against
-//! `opti_model::qwen4::qsa::step`, long enough for sparse selection, with T = 1, 3, 8 and
-//! prompt-sized steps; and `opti_qsa_select` alone against `ops::top_k` on 65536 blocks with ties.
+//! The QSA attention pipeline (`vm_attn_prep` → `vm_qsa_index` → `vm_qsa_select` →
+//! `vm_attn_decode` → `vm_attn_merge`) in CPU emulation against
+//! `missile_model::qwen4::qsa::step`, long enough for sparse selection, with T = 1, 3, 8 and
+//! prompt-sized steps; and `vm_qsa_select` alone against `ops::top_k` on 65536 blocks with ties.
 
 #[path = "moe_ple_util/mod.rs"]
 mod util;
 
 use anyhow::Result;
-use opti_kernels::args::core::{StepInfo, MAX_T};
-use opti_kernels::args::gdn_attn::{
+use missile_kernels::args::core::{StepInfo, MAX_T};
+use missile_kernels::args::gdn_attn::{
     qsa_buffers, AttnDecodeArgs, AttnMergeArgs, AttnPrepArgs, QsaIndexArgs, QsaSelectArgs, QSA_DENSE,
 };
-use opti_kernels::emu;
-use opti_model::gdn::OutputGate;
-use opti_model::ops::top_k;
-use opti_model::qwen4::config::LayerKind;
-use opti_model::qwen4::qsa::{self, QsaState};
-use opti_model::qwen4::weights::{AttentionWeights, IndexerWeights};
-use opti_model::qwen4::Qwen4Config;
-use opti_model::rope::Rope;
+use missile_kernels::emu;
+use missile_model::gdn::OutputGate;
+use missile_model::ops::top_k;
+use missile_model::qwen4::config::LayerKind;
+use missile_model::qwen4::qsa::{self, QsaState};
+use missile_model::qwen4::weights::{AttentionWeights, IndexerWeights};
+use missile_model::qwen4::Qwen4Config;
+use missile_model::rope::Rope;
 use util::{assert_close, f16_to_f32, f32_bytes, f32_matrix, HostA8, Rng};
 
 /// The device KV cache is f16 while the reference keeps f32 keys and values: a relative
@@ -343,7 +343,7 @@ fn check_compressed_blocks(
             key.iter_mut().zip(w.indexer.k.apply(x)).for_each(|(a, v)| *a += v);
         }
         key.iter_mut().for_each(|v| *v /= r as f32);
-        opti_model::ops::rms_norm(&mut key, &w.indexer.k_norm, c.rms_eps);
+        missile_model::ops::rms_norm(&mut key, &w.indexer.k_norm, c.rms_eps);
         rope.apply(&mut key, pos_offset + b * r);
         assert_close(&dev.blocks[b * d..(b + 1) * d], &key, F32_TOLERANCE, &format!("compressed block {b}"));
     }

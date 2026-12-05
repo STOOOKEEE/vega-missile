@@ -40,7 +40,7 @@ unsafe impl Send for Function {}
 unsafe impl Sync for Function {}
 
 impl Module {
-    /// Loads an ELF code object (e.g. `opti_kernels::CODE_OBJECT`) on `device`.
+    /// Loads an ELF code object (e.g. `missile_kernels::CODE_OBJECT`) on `device`.
     pub fn load(device: usize, code_object: &[u8]) -> Result<Self> {
         ensure!(!code_object.is_empty(), "empty code object");
         let runtime = hip()?;

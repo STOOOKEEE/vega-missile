@@ -3,7 +3,7 @@
 //! Value heads follow the GGUF "tiled" order: value head `j` reads key head `j % k_heads`.
 
 use anyhow::Result;
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 use crate::ops::{l2_normalize, rms_norm, sigmoid, silu, softplus};
 use crate::tensor::{load_vector, Matrix, Projection};

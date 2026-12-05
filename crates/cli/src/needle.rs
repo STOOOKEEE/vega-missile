@@ -1,4 +1,4 @@
-//! `opti needle`: long-context recall on the GPU engine. For each length, three secret codes
+//! `missile needle`: long-context recall on the GPU engine. For each length, three secret codes
 //! hidden at 10/50/90 % of a synthetic text must come back in the answer, with a small product;
 //! prefill and decode speed are measured on the same run.
 
@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
-use opti_engine::hybrid::generate::GpuGenerateOptions;
-use opti_gguf::GgufModel;
-use opti_model::sampling::SamplingParams;
-use opti_tokenizer::Tokenizer;
+use missile_engine::hybrid::generate::GpuGenerateOptions;
+use missile_gguf::GgufModel;
+use missile_model::sampling::SamplingParams;
+use missile_tokenizer::Tokenizer;
 
 use crate::chat::{self, Effort};
 use crate::gpu::{self, GpuArgs};
@@ -30,7 +30,7 @@ pub struct NeedleArgs {
     #[arg(short = 'n', long, default_value_t = DEFAULT_ANSWER_TOKENS)]
     max_tokens: usize,
     /// Writes each prompt (chat template applied) to `DIR/needle-LENGTH.txt`, to run the same
-    /// test with `opti generate --raw` or another engine.
+    /// test with `missile generate --raw` or another engine.
     #[arg(long)]
     save_prompts: Option<PathBuf>,
     /// Only writes the prompts (no GPU needed).

@@ -7,10 +7,10 @@
 //! plain decoding with the same random draws.
 
 use anyhow::{ensure, Result};
-use opti_kernels::args::core::{MAX_SNAPSHOTS, MAX_T};
-use opti_model::lookup::PromptLookup;
-use opti_model::generate::GenerationStats;
-use opti_model::sampling::{sample, Rng, SamplingParams};
+use missile_kernels::args::core::{MAX_SNAPSHOTS, MAX_T};
+use missile_model::lookup::PromptLookup;
+use missile_model::generate::GenerationStats;
+use missile_model::sampling::{sample, Rng, SamplingParams};
 
 use super::engine::HybridEngine;
 

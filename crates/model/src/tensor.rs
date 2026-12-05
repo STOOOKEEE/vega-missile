@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use anyhow::{bail, ensure, Context, Result};
-use opti_gguf::{GgmlType, GgufModel, TensorInfo};
+use missile_gguf::{GgmlType, GgufModel, TensorInfo};
 
 /// A 2-D weight `[rows, cols]` stored row-major in a ggml block format (one output per row).
 #[derive(Clone, Copy)]
@@ -34,7 +34,7 @@ impl<'a> Matrix<'a> {
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
         debug_assert_eq!(x.len(), self.cols);
         debug_assert_eq!(y.len(), self.rows);
-        opti_quant::matvec(self.ty, self.data, self.rows, x, y);
+        missile_quant::matvec(self.ty, self.data, self.rows, x, y);
     }
 
     pub fn apply(&self, x: &[f32]) -> Vec<f32> {
@@ -52,7 +52,7 @@ impl<'a> Matrix<'a> {
     /// One row dequantised to f32 (embedding lookups).
     pub fn row(&self, r: usize, out: &mut [f32]) -> Result<()> {
         let rb = self.row_bytes();
-        opti_quant::dequantize(self.ty, &self.data[r * rb..(r + 1) * rb], out)
+        missile_quant::dequantize(self.ty, &self.data[r * rb..(r + 1) * rb], out)
     }
 }
 
@@ -128,7 +128,7 @@ impl<'a> Projection<'a> {
 pub fn load_vector(model: &GgufModel, name: &str) -> Result<Vec<f32>> {
     let t = tensor(model, name)?;
     let mut out = vec![0.0; t.n_elements() as usize];
-    opti_quant::dequantize(t.ty, model.data(t), &mut out).with_context(|| format!("dequantize {name}"))?;
+    missile_quant::dequantize(t.ty, model.data(t), &mut out).with_context(|| format!("dequantize {name}"))?;
     Ok(out)
 }
 

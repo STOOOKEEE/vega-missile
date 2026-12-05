@@ -1,5 +1,5 @@
 //! Host-side helpers of the generic-kernel emulation tests: random data, device-format
-//! matrices built from opti_quant blocks, A8 buffers and launch shortcuts.
+//! matrices built from missile_quant blocks, A8 buffers and launch shortcuts.
 // Each test binary compiles this module and uses only part of it.
 #![allow(dead_code)]
 
@@ -7,12 +7,12 @@ use std::ptr;
 
 use anyhow::Result;
 use half::f16;
-use opti_gguf::GgmlType;
-use opti_kernels::args::core::{
+use missile_gguf::GgmlType;
+use missile_kernels::args::core::{
     GemmArgs, GemvArgs, Mat, QuantizeA8Args, StepInfo, A8, FORMAT_F16, FORMAT_F32, FORMAT_W4, FORMAT_W8,
     GEMV_MAX_T, MAX_T, QBLOCK,
 };
-use opti_kernels::emu;
+use missile_kernels::emu;
 
 const A8_QMAX: f32 = 127.0;
 /// Rows whose length is a multiple of this get one extra block of padding (KERNELS.md).
@@ -81,7 +81,7 @@ pub struct DeviceMatrix {
     codes: Vec<u8>,
     scales: Vec<u16>,
     mins: Vec<u16>,
-    /// GGUF type and bytes the CPU reference uses (`opti_quant::matvec`).
+    /// GGUF type and bytes the CPU reference uses (`missile_quant::matvec`).
     pub ty: GgmlType,
     pub gguf: Vec<u8>,
 }
@@ -102,7 +102,7 @@ impl DeviceMatrix {
     /// `y = W·x` with the CPU reference.
     pub fn reference_matvec(&self, x: &[f32]) -> Vec<f32> {
         let mut y = vec![0.0; self.rows];
-        opti_quant::matvec(self.ty, &self.gguf, self.rows, x, &mut y);
+        missile_quant::matvec(self.ty, &self.gguf, self.rows, x, &mut y);
         y
     }
 
@@ -119,7 +119,7 @@ impl DeviceMatrix {
     pub fn reference_row(&self, r: usize) -> Vec<f32> {
         let row_bytes = self.ty.row_bytes(self.cols);
         let mut out = vec![0.0; self.cols];
-        opti_quant::dequantize(self.ty, &self.gguf[r * row_bytes..(r + 1) * row_bytes], &mut out)
+        missile_quant::dequantize(self.ty, &self.gguf[r * row_bytes..(r + 1) * row_bytes], &mut out)
             .expect("supported type");
         out
     }
@@ -128,7 +128,7 @@ impl DeviceMatrix {
 /// W8 from the Q8_0 quantization of random weights in `[-scale, scale)` (exact repack).
 pub fn w8_matrix(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> DeviceMatrix {
     let mut gguf = Vec::new();
-    opti_quant::quantize_q8_0(&rng.vec(rows * cols, scale), &mut gguf);
+    missile_quant::quantize_q8_0(&rng.vec(rows * cols, scale), &mut gguf);
     let stride = padded_stride(cols);
     let mut codes = vec![0u8; rows * stride];
     let mut scales = Vec::with_capacity(rows * cols / QBLOCK);
@@ -155,7 +155,7 @@ pub fn w4_matrix(rng: &mut Rng, rows: usize, cols: usize) -> DeviceMatrix {
     let mut scales = Vec::with_capacity(rows * cols / QBLOCK);
     let mut mins = Vec::with_capacity(rows * cols / QBLOCK);
     for (b, block) in gguf.as_chunks::<Q4_K_BYTES>().0.iter().enumerate() {
-        let affine = opti_quant::q4_k_affine(block);
+        let affine = missile_quant::q4_k_affine(block);
         let (r, c0) = (b * Q4_K_LEN / cols, b * Q4_K_LEN % cols);
         for g in 0..Q4_K_GROUPS {
             scales.push(f16::from_f32(affine.scales[g]).to_bits());
@@ -276,7 +276,7 @@ pub fn launch_gemv(
     emu::run(&args)
 }
 
-/// `opti_gemm` (W8/W4) launched with the geometry of the step's token count.
+/// `vm_gemm` (W8/W4) launched with the geometry of the step's token count.
 pub fn launch_gemm(w: &DeviceMatrix, xq: &mut A8Buffer, y: &mut [f32], out: &GemvOutput, step: &StepInfo) -> Result<()> {
     let args = GemmArgs {
         w: w.mat(),
@@ -291,7 +291,7 @@ pub fn launch_gemm(w: &DeviceMatrix, xq: &mut A8Buffer, y: &mut [f32], out: &Gem
     emu::run_tokens(0, &args, step.n_tokens as usize)
 }
 
-/// The engine's choice: `opti_gemv` up to `GEMV_MAX_T` tokens, `opti_gemm` above.
+/// The engine's choice: `vm_gemv` up to `GEMV_MAX_T` tokens, `vm_gemm` above.
 pub fn launch_matmul(
     w: &DeviceMatrix,
     xq: &mut A8Buffer,

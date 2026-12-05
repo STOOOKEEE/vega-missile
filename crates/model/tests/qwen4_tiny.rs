@@ -4,11 +4,11 @@
 mod common;
 
 use common::{fixture_dir, read_npy, read_prompt, Comparison};
-use opti_gguf::GgufModel;
-use opti_model::generate::{generate, greedy, Drafter, GenerateOptions, MtpDrafter};
-use opti_model::qwen4::mtp::Qwen4Mtp;
-use opti_model::qwen4::Qwen4Model;
-use opti_model::sampling::SamplingParams;
+use missile_gguf::GgufModel;
+use missile_model::generate::{generate, greedy, Drafter, GenerateOptions, MtpDrafter};
+use missile_model::qwen4::mtp::Qwen4Mtp;
+use missile_model::qwen4::Qwen4Model;
+use missile_model::sampling::SamplingParams;
 
 const FIXTURE: &str = "tiny-qwen4";
 const F32_TOLERANCE: f32 = 2e-4;

@@ -1,6 +1,6 @@
 //! Minimal GGUF v3 writer used to build test fixtures.
 
-use opti_gguf::{GgmlType, MetaValue};
+use missile_gguf::{GgmlType, MetaValue};
 
 const DEFAULT_ALIGNMENT: usize = 32;
 

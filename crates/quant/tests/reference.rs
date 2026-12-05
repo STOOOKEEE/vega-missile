@@ -1,8 +1,8 @@
-//! Compares opti-quant with gguf-py on fixtures from `gen_reference.py`.
+//! Compares missile-quant with gguf-py on fixtures from `gen_reference.py`.
 
 use std::path::PathBuf;
 
-use opti_quant::{dequantize, dot, matvec, quantize_q8_0, supported, GgmlType};
+use missile_quant::{dequantize, dot, matvec, quantize_q8_0, supported, GgmlType};
 
 const FIXTURE_TYPES: [GgmlType; 16] = [
     GgmlType::F32,

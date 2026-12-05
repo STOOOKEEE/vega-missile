@@ -2,8 +2,8 @@
 //! `qwen35`), repacked to device formats (still in host memory).
 
 use anyhow::{bail, ensure, Context, Result};
-use opti_gguf::GgufModel;
-use opti_model::tensor::load_vector;
+use missile_gguf::GgufModel;
+use missile_model::tensor::load_vector;
 
 use crate::arch::{ArchDims, Family, Mixer};
 use crate::placement::{self, Shard};

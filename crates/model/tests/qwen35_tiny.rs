@@ -6,8 +6,8 @@ mod common;
 use std::path::PathBuf;
 
 use common::{fixture_dir, read_npy, read_prompt, Comparison};
-use opti_gguf::GgufModel;
-use opti_model::qwen35::{MtpState, Qwen35Model, Qwen35Mtp};
+use missile_gguf::GgufModel;
+use missile_model::qwen35::{MtpState, Qwen35Model, Qwen35Mtp};
 
 const FIXTURE: &str = "tiny-qwen35";
 const F32_FILE: &str = "tiny-qwen35-f32.gguf";

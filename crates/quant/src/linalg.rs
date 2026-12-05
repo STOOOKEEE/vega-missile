@@ -1,6 +1,6 @@
 //! Dot product and matrix-vector product on quantized rows.
 
-use opti_gguf::GgmlType;
+use missile_gguf::GgmlType;
 use rayon::prelude::*;
 
 use crate::decoder::{decoder, BlockDecoder};

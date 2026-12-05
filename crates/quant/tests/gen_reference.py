@@ -1,4 +1,4 @@
-"""Generates reference fixtures for opti-quant from gguf-py.
+"""Generates reference fixtures for missile-quant from gguf-py.
 
 Run from the workspace root:
     PYTHONPATH=../refs/ggml-org_llama.cpp/gguf-py ../refs/pyref/.venv/bin/python \

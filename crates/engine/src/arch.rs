@@ -2,10 +2,10 @@
 //! Qwen3.8-Flash-Next and Qwen4 `qwen4exp`), independent of which config it came from.
 
 use anyhow::{bail, Result};
-use opti_gguf::GgufModel;
-use opti_model::gdn::GdnDims;
-use opti_model::qwen35::config::{LayerKind as DenseKind, Qwen35Config};
-use opti_model::qwen4::config::{LayerKind as HybridKind, PleConfig, Qwen4Config};
+use missile_gguf::GgufModel;
+use missile_model::gdn::GdnDims;
+use missile_model::qwen35::config::{LayerKind as DenseKind, Qwen35Config};
+use missile_model::qwen4::config::{LayerKind as HybridKind, PleConfig, Qwen4Config};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mixer {
@@ -66,8 +66,8 @@ pub enum Family {
 impl ArchDims {
     pub fn from_gguf(m: &GgufModel) -> Result<Self> {
         match m.architecture()? {
-            opti_model::qwen4::config::ARCH => Ok(Self::from(&Qwen4Config::from_gguf(m)?)),
-            opti_model::qwen35::config::ARCH => Ok(Self::from(&Qwen35Config::from_gguf(m)?)),
+            missile_model::qwen4::config::ARCH => Ok(Self::from(&Qwen4Config::from_gguf(m)?)),
+            missile_model::qwen35::config::ARCH => Ok(Self::from(&Qwen35Config::from_gguf(m)?)),
             other => bail!("architecture {other} is not supported by the GPU engine"),
         }
     }

@@ -3,7 +3,7 @@
 //! Split: GDN key heads (and the value heads that read them), attention KV heads (and their
 //! query heads), the width of every expert, the vocabulary of the output head. Replicated: the
 //! residual streams, the gated-residual matrices, the router, the QSA indexer and the PLE
-//! projections. Every split block ends in a partial sum that `opti_allreduce2` completes.
+//! projections. Every split block ends in a partial sum that `vm_allreduce2` completes.
 
 use std::ops::Range;
 
@@ -125,8 +125,8 @@ pub fn vocab_part(cfg: &ArchDims, shard: Shard) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opti_model::gdn::OutputGate;
-    use opti_model::qwen4::Qwen4Config;
+    use missile_model::gdn::OutputGate;
+    use missile_model::qwen4::Qwen4Config;
 
     fn cfg() -> ArchDims {
         ArchDims::from(&Qwen4Config {

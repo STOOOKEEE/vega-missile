@@ -1,7 +1,7 @@
 //! Reference Q8_0 quantization (`quantize_row_q8_0_ref`).
 
 use half::f16;
-use opti_gguf::GgmlType;
+use missile_gguf::GgmlType;
 
 const Q8_MAX: f32 = 127.0;
 

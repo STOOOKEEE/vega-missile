@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use anyhow::{ensure, Result};
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 use super::config::Qwen4Config;
 use super::hyper::{inject, mix};

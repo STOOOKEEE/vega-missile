@@ -1,10 +1,10 @@
-//! Runs `opti_smoke_axpy` on device 0; skips (with a printed reason) without a GPU.
+//! Runs `vm_smoke_axpy` on device 0; skips (with a printed reason) without a GPU.
 
 use std::mem::size_of;
 
 use anyhow::{Context, Result};
-use opti_hip::{device_count, hip, DeviceBuffer, Module, Stream};
-use opti_kernels::{SmokeAxpyArgs, CODE_OBJECT, SMOKE_AXPY_BLOCK};
+use missile_hip::{device_count, hip, DeviceBuffer, Module, Stream};
+use missile_kernels::{SmokeAxpyArgs, CODE_OBJECT, SMOKE_AXPY_BLOCK};
 
 const DEVICE: usize = 0;
 /// Deliberately not a multiple of the block size, to exercise the tail.
@@ -62,7 +62,7 @@ fn smoke_axpy_matches_host() -> Result<()> {
         return Ok(());
     }
     let image = CODE_OBJECT.context("no code object embedded")?;
-    let kernel = Module::load(DEVICE, image)?.function("opti_smoke_axpy")?;
+    let kernel = Module::load(DEVICE, image)?.function("vm_smoke_axpy")?;
     let stream = Stream::new(DEVICE)?;
 
     let x: Vec<f32> = (0..N).map(|i| i as f32 * 0.25).collect();

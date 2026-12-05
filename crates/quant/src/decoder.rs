@@ -1,6 +1,6 @@
 //! Dispatch from a ggml type to its block decoder.
 
-use opti_gguf::GgmlType;
+use missile_gguf::GgmlType;
 
 use crate::formats::{float, iq4, k_quants, legacy, mxfp4};
 

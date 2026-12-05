@@ -1,7 +1,7 @@
 //! `qwen35` hyper-parameters (Qwen3.5 / Qwen3.6 / Qwen3.8 dense) read from GGUF metadata.
 
 use anyhow::{ensure, Context, Result};
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 use crate::gdn::{GdnDims, OutputGate};
 

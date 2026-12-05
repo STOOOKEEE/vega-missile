@@ -1,7 +1,7 @@
-//! Runs `opti_smoke_axpy` in CPU emulation: block barriers, wave reductions, sdot4.
+//! Runs `vm_smoke_axpy` in CPU emulation: block barriers, wave reductions, sdot4.
 
 use anyhow::Result;
-use opti_kernels::{emu, SmokeAxpyArgs, SMOKE_AXPY_BLOCK};
+use missile_kernels::{emu, SmokeAxpyArgs, SMOKE_AXPY_BLOCK};
 
 /// Not a multiple of the block size, to exercise the tail.
 const N: usize = 1000;
@@ -60,8 +60,8 @@ fn smoke_axpy_matches_host() -> Result<()> {
 #[test]
 fn unknown_kernel_and_bad_args_are_errors() {
     let args = 0u32;
-    assert!(emu::launch("opti_no_such_kernel", [1, 1, 1], [64, 1, 1], &args).is_err());
-    assert!(emu::launch("opti_smoke_axpy", [1, 1, 1], [64, 1, 1], &args).is_err());
+    assert!(emu::launch("vm_no_such_kernel", [1, 1, 1], [64, 1, 1], &args).is_err());
+    assert!(emu::launch("vm_smoke_axpy", [1, 1, 1], [64, 1, 1], &args).is_err());
 }
 
 #[test]

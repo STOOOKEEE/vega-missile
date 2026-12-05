@@ -8,7 +8,7 @@ mod quantize;
 
 use anyhow::{ensure, Context, Result};
 
-pub use opti_gguf::GgmlType;
+pub use missile_gguf::GgmlType;
 
 pub use formats::k_quants::{q4_k_affine, Q4kAffine};
 pub use linalg::{dot, matvec};

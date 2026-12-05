@@ -7,12 +7,12 @@
 mod common;
 
 use common::{check_within, logits_by_steps, prompt, CAPACITY, VOCAB};
-use opti_engine::gpu::Gpu;
-use opti_engine::hybrid::engine::{HeadInput, HybridEngine};
-use opti_engine::hybrid::generate::GpuGenerateOptions;
-use opti_gguf::GgufModel;
-use opti_model::qwen35::{MtpState, Qwen35Model, Qwen35Mtp};
-use opti_model::sampling::SamplingParams;
+use missile_engine::gpu::Gpu;
+use missile_engine::hybrid::engine::{HeadInput, HybridEngine};
+use missile_engine::hybrid::generate::GpuGenerateOptions;
+use missile_gguf::GgufModel;
+use missile_model::qwen35::{MtpState, Qwen35Model, Qwen35Mtp};
+use missile_model::sampling::SamplingParams;
 
 /// This tiny random model amplifies int8 noise: the CPU reference itself moves by 3-12 % (median
 /// 5 %) between the f32 and Q8_0 weights. The engine adds A8 activations of the same size.

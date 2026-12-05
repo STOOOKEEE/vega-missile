@@ -1,4 +1,4 @@
-//! Recurrent-depth core (Looped-Qwen4, `opti_model::qwen4::loop_adapter`): the middle layers
+//! Recurrent-depth core (Looped-Qwen4, `missile_model::qwen4::loop_adapter`): the middle layers
 //! run `passes` times per token, each extra pass with its own GDN states and KV caches. Before
 //! an extra pass the workspace entry blends the prelude output (anchor) with the previous
 //! pass's core exit; cross-pass mixers in front of some core layers add a low-rank message from
@@ -7,9 +7,9 @@
 use std::ops::Range;
 
 use anyhow::{ensure, Result};
-use opti_kernels::args::core::{GroupNormQuantArgs, MAX_T};
-use opti_kernels::args::loop_mix::LoopMixArgs;
-use opti_model::qwen4::loop_adapter::{LoopAdapter, LowRank, PassGates, RMS_MATCH_EPS};
+use missile_kernels::args::core::{GroupNormQuantArgs, MAX_T};
+use missile_kernels::args::loop_mix::LoopMixArgs;
+use missile_model::qwen4::loop_adapter::{LoopAdapter, LowRank, PassGates, RMS_MATCH_EPS};
 
 use super::blocks::{Act, Ctx};
 use super::buffers::LayerMemory;
@@ -170,7 +170,7 @@ impl DevRecurrence {
     }
 }
 
-/// Optional inputs of one `opti_loop_mix` launch.
+/// Optional inputs of one `vm_loop_mix` launch.
 #[derive(Default)]
 struct Blend {
     delta: Option<(*const f32, *const f32)>,

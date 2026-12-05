@@ -6,7 +6,7 @@
 //! draft step (llama.cpp `graph_mtp`).
 
 use anyhow::Result;
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 use super::hyper::mix;
 use super::model::{LayerState, Qwen4Model, StepOutput};

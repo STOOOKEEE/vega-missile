@@ -1,4 +1,4 @@
-//! Generic kernels in CPU emulation against the CPU reference (opti_quant, opti_model).
+//! Generic kernels in CPU emulation against the CPU reference (missile_quant, missile_model).
 
 mod core_util;
 
@@ -7,15 +7,15 @@ use core_util::{
     assert_a8_row, assert_close, f16_matrix, f32_matrix_from, launch_gemm, launch_gemv, launch_matmul,
     launch_quantize_a8, step, w4_matrix, w8_matrix, A8Buffer, DeviceMatrix, GemvOutput, Rng,
 };
-use opti_kernels::args::core::{
+use missile_kernels::args::core::{
     topk_parts, ArgmaxArgs, EmbedArgs, GroupNormQuantArgs, HcInjectArgs, HcUpMixArgs, StepInfo, TopkArgs,
     GEMV_MAX_T, MAX_T,
 };
-use opti_kernels::emu;
-use opti_model::ops::{argmax, group_rms_norm, sigmoid, silu, top_k};
-use opti_model::qwen4::hyper::{inject, mix};
-use opti_model::qwen4::weights::HyperWeights;
-use opti_model::tensor::{Matrix, Projection};
+use missile_kernels::emu;
+use missile_model::ops::{argmax, group_rms_norm, sigmoid, silu, top_k};
+use missile_model::qwen4::hyper::{inject, mix};
+use missile_model::qwen4::weights::HyperWeights;
+use missile_model::tensor::{Matrix, Projection};
 
 /// f32 results computed in a different order than the reference (relative to Σ|w·x|).
 const F32_TOL: f32 = 1e-5;
@@ -75,7 +75,7 @@ fn check_matmul(kernel: MatKernel, w: &DeviceMatrix, n_tokens: usize, tol: f32, 
         }
         for t in 0..n_tokens {
             let input = match w.ty {
-                opti_gguf::GgmlType::F16 | opti_gguf::GgmlType::F32 => x[t * w.cols..(t + 1) * w.cols].to_vec(),
+                missile_gguf::GgmlType::F16 | missile_gguf::GgmlType::F32 => x[t * w.cols..(t + 1) * w.cols].to_vec(),
                 _ => xq.dequantized(t),
             };
             let row = |r: usize| {

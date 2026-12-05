@@ -5,26 +5,26 @@
 // card 0 + card 1 in that order so both cards hold identical bits. Epochs grow along each
 // card's stream, and the receive buffer alternates with the epoch parity: the peer can only
 // reuse a parity after this card has raised the next epoch, i.e. finished reading.
-#include "include/opti.h"
+#include "include/vm.h"
 
 #define ALLREDUCE2_BUFFERS 2
 
-OPTI_DEVICE uint32_t allreduce2_epoch(const StepInfo* step, const AllReduce2Link& link) {
+VM_DEVICE uint32_t allreduce2_epoch(const StepInfo* step, const AllReduce2Link& link) {
     return step->seq * link.epoch_stride + link.epoch_offset;
 }
 
 // Columns [begin, end) of the block.
-OPTI_DEVICE void allreduce2_slice(const AllReduce2Link& link, int32_t* begin, int32_t* end) {
+VM_DEVICE void allreduce2_slice(const AllReduce2Link& link, int32_t* begin, int32_t* end) {
     const int32_t per_block = (link.n + link.blocks - 1) / link.blocks;
     *begin = (int32_t)block_x() * per_block;
     *end = *begin + per_block < link.n ? *begin + per_block : link.n;
 }
 
 // Exchanges the block's slice with the peer; returns the peer's copy of the partials.
-OPTI_DEVICE const float* allreduce2_exchange(const StepInfo* step, const AllReduce2Link& link,
+VM_DEVICE const float* allreduce2_exchange(const StepInfo* step, const AllReduce2Link& link,
                                              const float* local, int32_t n_tokens) {
     const uint32_t epoch = allreduce2_epoch(step, link);
-    const size_t buffer = (size_t)(epoch % ALLREDUCE2_BUFFERS) * OPTI_MAX_T * link.n;
+    const size_t buffer = (size_t)(epoch % ALLREDUCE2_BUFFERS) * VM_MAX_T * link.n;
     int32_t begin, end;
     allreduce2_slice(link, &begin, &end);
     for (int32_t t = 0; t < n_tokens; ++t) {
@@ -46,11 +46,11 @@ OPTI_DEVICE const float* allreduce2_exchange(const StepInfo* step, const AllRedu
 }
 
 // Card 0's value plus card 1's value, whichever card runs.
-OPTI_DEVICE float allreduce2_ordered_sum(int32_t rank, float mine, float theirs) {
+VM_DEVICE float allreduce2_ordered_sum(int32_t rank, float mine, float theirs) {
     return rank == 0 ? mine + theirs : theirs + mine;
 }
 
-OPTI_KERNEL __launch_bounds__(ALLREDUCE2_BLOCK) void opti_allreduce2(const AllReduce2Args a) {
+VM_KERNEL __launch_bounds__(ALLREDUCE2_BLOCK) void vm_allreduce2(const AllReduce2Args a) {
     const int32_t n_tokens = a.step->n_tokens;
     const float* peer = allreduce2_exchange(a.step, a.link, a.local, n_tokens);
     const int32_t n = a.link.n;
@@ -64,7 +64,7 @@ OPTI_KERNEL __launch_bounds__(ALLREDUCE2_BLOCK) void opti_allreduce2(const AllRe
     }
 }
 
-OPTI_KERNEL __launch_bounds__(ALLREDUCE2_BLOCK) void opti_allreduce2_inject(const AllReduce2InjectArgs a) {
+VM_KERNEL __launch_bounds__(ALLREDUCE2_BLOCK) void vm_allreduce2_inject(const AllReduce2InjectArgs a) {
     const int32_t n_tokens = a.step->n_tokens;
     const float* peer = allreduce2_exchange(a.step, a.link, a.local, n_tokens);
     const int32_t n = a.link.n;

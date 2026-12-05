@@ -1,7 +1,7 @@
 //! Weights and activation buffers living on one device, viewed as kernel argument structs.
 
 use anyhow::Result;
-use opti_kernels::args::core::{Mat, A8};
+use missile_kernels::args::core::{Mat, A8};
 
 use crate::gpu::{Buffer, Gpu};
 use crate::repack::{DeviceMatrix, QBLOCK};

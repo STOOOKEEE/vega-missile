@@ -5,9 +5,9 @@
 use std::ptr;
 
 use half::f16;
-use opti_gguf::GgmlType;
-use opti_kernels::args::core::{Mat, StepInfo, A8, FORMAT_W4, FORMAT_W8, MAX_T};
-use opti_model::tensor::Matrix;
+use missile_gguf::GgmlType;
+use missile_kernels::args::core::{Mat, StepInfo, A8, FORMAT_W4, FORMAT_W8, MAX_T};
+use missile_model::tensor::Matrix;
 
 pub const QBLOCK: usize = 32;
 const Q8_MAX: f32 = 127.0;
@@ -101,7 +101,7 @@ pub struct W8Weights {
 impl W8Weights {
     pub fn random(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Self {
         let mut q8_0 = Vec::new();
-        opti_quant::quantize_q8_0(&rng.vec(rows * cols, scale), &mut q8_0);
+        missile_quant::quantize_q8_0(&rng.vec(rows * cols, scale), &mut q8_0);
         let block_bytes = GgmlType::Q8_0.block_bytes();
         let scale_bytes = size_of::<u16>();
         let mut codes = Vec::with_capacity(rows * cols);

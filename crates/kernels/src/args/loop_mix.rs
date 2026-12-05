@@ -1,10 +1,10 @@
-//! Arguments of `opti_loop_mix` (`kernels/include/args/loop.h`): the bridges of a
+//! Arguments of `vm_loop_mix` (`kernels/include/args/loop.h`): the bridges of a
 //! recurrent-depth core.
 
 use super::core::{StepInfo, MAX_T};
 use super::{token_grid, Kernel, LaunchDims};
 
-/// Block size `opti_loop_mix` is compiled for (`LOOP_BLOCK` in loop.hip).
+/// Block size `vm_loop_mix` is compiled for (`LOOP_BLOCK` in loop.hip).
 pub const LOOP_BLOCK: u32 = 256;
 
 /// Per stream `s` and token `t`, with `ρ = rms(base_s)` and `d = delta_s · ρ / rms(delta_s)`:
@@ -30,7 +30,7 @@ pub struct LoopMixArgs {
 }
 
 impl Kernel for LoopMixArgs {
-    const NAME: &'static str = "opti_loop_mix";
+    const NAME: &'static str = "vm_loop_mix";
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
     }

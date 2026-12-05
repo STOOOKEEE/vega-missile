@@ -1,4 +1,4 @@
-//! `opti run` and `opti bench`: the GPU engine on MI50 cards (or the CPU emulator with the
+//! `missile run` and `missile bench`: the GPU engine on MI50 cards (or the CPU emulator with the
 //! `emu` feature and `--emulate`).
 
 use std::io::Write;
@@ -6,21 +6,21 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use opti_engine::gpu::Gpu;
-use opti_engine::hybrid::engine::HybridEngine;
-use opti_engine::hybrid::generate::GpuGenerateOptions;
-use opti_gguf::GgufModel;
-use opti_model::generate::GenerationStats;
-use opti_model::qwen4::loop_adapter::LoopAdapter;
-use opti_model::sampling::SamplingParams;
-use opti_tokenizer::Tokenizer;
+use missile_engine::gpu::Gpu;
+use missile_engine::hybrid::engine::HybridEngine;
+use missile_engine::hybrid::generate::GpuGenerateOptions;
+use missile_gguf::GgufModel;
+use missile_model::generate::GenerationStats;
+use missile_model::qwen4::loop_adapter::LoopAdapter;
+use missile_model::sampling::SamplingParams;
+use missile_tokenizer::Tokenizer;
 
 use crate::chat;
 
 /// Context the engine allocates when none is given.
 const DEFAULT_CONTEXT: usize = 32768;
 const GIB: f64 = (1u64 << 30) as f64;
-/// Synthetic prompt length of `opti bench`.
+/// Synthetic prompt length of `missile bench`.
 const DEFAULT_BENCH_PROMPT: usize = 512;
 
 #[derive(clap::Args)]

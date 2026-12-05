@@ -1,5 +1,5 @@
 [package]
-name = "opti-quant"
+name = "missile-quant"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,4 +8,4 @@ license.workspace = true
 anyhow = { workspace = true }
 half = { workspace = true }
 rayon = { workspace = true }
-opti-gguf = { workspace = true }
+missile-gguf = { workspace = true }

@@ -4,7 +4,7 @@
 //! gated full attention; the head reads `rms(x)` after the last block.
 
 use anyhow::{ensure, Result};
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 use super::attention::{self, KvCache};
 use super::config::Qwen35Config;

@@ -1,16 +1,16 @@
-//! `opti score`: mean negative log-likelihood of a text on the CPU reference (teacher forcing),
+//! `missile score`: mean negative log-likelihood of a text on the CPU reference (teacher forcing),
 //! to compare quantisations or the recurrent-depth loop on the same tokens.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
-use opti_model::generate::CausalModel;
-use opti_model::qwen35::Qwen35Model;
-use opti_model::qwen4::loop_adapter::LoopAdapter;
-use opti_model::qwen4::looped::LoopedQwen4;
-use opti_model::qwen4::Qwen4Model;
-use opti_tokenizer::Tokenizer;
+use missile_model::generate::CausalModel;
+use missile_model::qwen35::Qwen35Model;
+use missile_model::qwen4::loop_adapter::LoopAdapter;
+use missile_model::qwen4::looped::LoopedQwen4;
+use missile_model::qwen4::Qwen4Model;
+use missile_tokenizer::Tokenizer;
 
 #[derive(clap::Args)]
 pub struct ScoreArgs {
@@ -34,7 +34,7 @@ pub fn run(args: &ScoreArgs) -> Result<()> {
     let ids = tokenizer.encode(&text, true);
     ensure!(ids.len() >= 2, "need at least two tokens to score");
     match gguf.architecture()? {
-        opti_model::qwen4::config::ARCH => {
+        missile_model::qwen4::config::ARCH => {
             let model = Qwen4Model::load(&gguf)?;
             match &args.loop_adapter {
                 Some(dir) => {
@@ -44,7 +44,7 @@ pub fn run(args: &ScoreArgs) -> Result<()> {
                 None => score(&model, &ids),
             }
         }
-        opti_model::qwen35::config::ARCH => {
+        missile_model::qwen35::config::ARCH => {
             ensure!(args.loop_adapter.is_none(), "--loop needs a Qwen4 model");
             score(&Qwen35Model::load(&gguf)?, &ids)
         }

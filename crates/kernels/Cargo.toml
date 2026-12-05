@@ -1,12 +1,12 @@
 [package]
-name = "opti-kernels"
+name = "missile-kernels"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 build = "build.rs"
 
 [features]
-# Compiles every kernel for the host too and exposes `opti_kernels::emu` (CPU emulation).
+# Compiles every kernel for the host too and exposes `missile_kernels::emu` (CPU emulation).
 emu = []
 
 [dependencies]
@@ -17,9 +17,9 @@ anyhow = { workspace = true }
 cc = "1.2"
 
 [dev-dependencies]
-opti-kernels = { path = ".", features = ["emu"] }
-opti-hip = { workspace = true }
-opti-model = { workspace = true }
-opti-quant = { workspace = true }
-opti-gguf = { workspace = true }
+missile-kernels = { path = ".", features = ["emu"] }
+missile-hip = { workspace = true }
+missile-model = { workspace = true }
+missile-quant = { workspace = true }
+missile-gguf = { workspace = true }
 half = { workspace = true }

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from tokenizers import Tokenizer
 
-# <ai-lab>/inference-opti/crates/tokenizer/tests/gen_reference.py -> <ai-lab>/refs/...
+# <ai-lab>/<repo>/crates/tokenizer/tests/gen_reference.py -> <ai-lab>/refs/...
 DEFAULT_TOKENIZER = Path(__file__).resolve().parents[4] / "refs/qwen4-tokenizer/tokenizer-compat/tokenizer.json"
 FIXTURE = Path(__file__).parent / "fixtures" / "reference.json"
 

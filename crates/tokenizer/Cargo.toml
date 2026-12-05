@@ -1,5 +1,5 @@
 [package]
-name = "opti-tokenizer"
+name = "missile-tokenizer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 fancy-regex = { workspace = true }
-opti-gguf = { workspace = true }
+missile-gguf = { workspace = true }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

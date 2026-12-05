@@ -1,20 +1,20 @@
 //! Looped-Qwen4 (recurrent-depth core) through the emulated GPU step against the CPU
-//! reference `opti_model::qwen4::looped`, on the tiny Qwen4 fixtures of `qwen4_emulated.rs`.
+//! reference `missile_model::qwen4::looped`, on the tiny Qwen4 fixtures of `qwen4_emulated.rs`.
 
 #![cfg(feature = "emu")]
 
 mod common;
 
 use common::{check_within, fixture_in, logits_by_steps, prompt, CAPACITY};
-use opti_engine::gpu::Gpu;
-use opti_engine::hybrid::engine::HybridEngine;
-use opti_engine::hybrid::generate::GpuGenerateOptions;
-use opti_gguf::GgufModel;
-use opti_model::generate::CausalModel;
-use opti_model::qwen4::loop_adapter::{CrossPassMixer, LoopAdapter, LoopConfig, LowRank, PassGates, WorkspaceEntry};
-use opti_model::qwen4::looped::LoopedQwen4;
-use opti_model::qwen4::Qwen4Model;
-use opti_model::sampling::SamplingParams;
+use missile_engine::gpu::Gpu;
+use missile_engine::hybrid::engine::HybridEngine;
+use missile_engine::hybrid::generate::GpuGenerateOptions;
+use missile_gguf::GgufModel;
+use missile_model::generate::CausalModel;
+use missile_model::qwen4::loop_adapter::{CrossPassMixer, LoopAdapter, LoopConfig, LowRank, PassGates, WorkspaceEntry};
+use missile_model::qwen4::looped::LoopedQwen4;
+use missile_model::qwen4::Qwen4Model;
+use missile_model::sampling::SamplingParams;
 
 /// Three passes over layers 2..6 with a mixer in front of the attention layer 3.
 const PASSES: usize = 3;

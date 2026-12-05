@@ -1,4 +1,4 @@
-// Gated DeltaNet step (reference: opti_model::gdn::step without its projections).
+// Gated DeltaNet step (reference: missile_model::gdn::step without its projections).
 //
 // One block per value head processes the T tokens of the step in order. The fp32 head state
 // (Dk x Dv) lives in registers for the whole step: GDN_KK_SPLIT threads share one value column
@@ -6,14 +6,14 @@
 // with quad DPP moves. Per token q/k sit in LDS split per row quarter with a padded stride so
 // the four quarters read distinct banks with ds_read_b128. Tokens are staged in LDS
 // GDN_TOKEN_TILE at a time; the state stays in registers across tiles.
-#include "include/opti.h"
+#include "include/vm.h"
 
 #define GDN_BLOCK 512
-#define GDN_WAVES (GDN_BLOCK / OPTI_WAVE_SIZE)
+#define GDN_WAVES (GDN_BLOCK / VM_WAVE_SIZE)
 #define GDN_MAX_DK 128
 #define GDN_MAX_DV 128
 #define GDN_KK_SPLIT 4
-#define GDN_COLS_PER_WAVE (OPTI_WAVE_SIZE / GDN_KK_SPLIT)
+#define GDN_COLS_PER_WAVE (VM_WAVE_SIZE / GDN_KK_SPLIT)
 #define GDN_MAX_ROWS (GDN_MAX_DK / GDN_KK_SPLIT)
 #define GDN_VEC 4
 #define GDN_MAX_ROW_VECS (GDN_MAX_ROWS / GDN_VEC)
@@ -54,14 +54,14 @@ struct GdnTile {
     int32_t n;
 };
 
-OPTI_DEVICE float gdn_softplus(float x) {
+VM_DEVICE float gdn_softplus(float x) {
     return x > GDN_SOFTPLUS_LINEAR_ABOVE ? x : fast_log(1.0f + fast_exp(x));
 }
 
-OPTI_DEVICE float gdn_sigmoid(float x) { return 1.0f / (1.0f + fast_exp(-x)); }
+VM_DEVICE float gdn_sigmoid(float x) { return 1.0f / (1.0f + fast_exp(-x)); }
 
 // Global conv channel of local channel `i` (q, k of the key head, then v of the value head).
-OPTI_DEVICE int32_t gdn_channel(const GdnStepArgs& a, const GdnHead& h, int32_t i) {
+VM_DEVICE int32_t gdn_channel(const GdnStepArgs& a, const GdnHead& h, int32_t i) {
     int32_t key_width = a.k_heads * a.k_dim;
     if (i < a.k_dim) return h.k_head * a.k_dim + i;
     if (i < 2 * a.k_dim) return key_width + h.k_head * a.k_dim + (i - a.k_dim);
@@ -70,20 +70,20 @@ OPTI_DEVICE int32_t gdn_channel(const GdnStepArgs& a, const GdnHead& h, int32_t 
 
 // Raw conv input of channel `c` at position `p`: current-step tokens come from proj, older
 // ones from the ring, positions before the sequence start are zero.
-OPTI_DEVICE float gdn_conv_input(const GdnStepArgs& a, const GdnHead& h, int32_t c, int32_t p) {
+VM_DEVICE float gdn_conv_input(const GdnStepArgs& a, const GdnHead& h, int32_t c, int32_t p) {
     if (p >= h.pos0) return a.proj[(size_t)(p - h.pos0) * a.proj_stride + c];
     if (p < 0) return 0.0f;
     return a.conv_ring[(size_t)(p % a.conv_slots) * h.channels + c];
 }
 
-OPTI_DEVICE void gdn_store_qk(float4 (*dst)[GDN_KK_SPLIT][GDN_QUARTER_VECS], int32_t t, int32_t kk,
+VM_DEVICE void gdn_store_qk(float4 (*dst)[GDN_KK_SPLIT][GDN_QUARTER_VECS], int32_t t, int32_t kk,
                               int32_t rows, float value) {
     int32_t quarter = kk / rows;
     int32_t row = kk % rows;
     dst[t][quarter][row / GDN_VEC][row % GDN_VEC] = value;
 }
 
-OPTI_DEVICE float gdn_load_qk(float4 (*src)[GDN_KK_SPLIT][GDN_QUARTER_VECS], int32_t t, int32_t kk,
+VM_DEVICE float gdn_load_qk(float4 (*src)[GDN_KK_SPLIT][GDN_QUARTER_VECS], int32_t t, int32_t kk,
                               int32_t rows) {
     int32_t quarter = kk / rows;
     int32_t row = kk % rows;
@@ -91,7 +91,7 @@ OPTI_DEVICE float gdn_load_qk(float4 (*src)[GDN_KK_SPLIT][GDN_QUARTER_VECS], int
 }
 
 // Causal depthwise conv + SiLU of this head's channels for the tile's tokens; updates the ring.
-OPTI_DEVICE void gdn_convolve(const GdnStepArgs& a, const GdnHead& h, const GdnTile& tile, GdnShared& sh) {
+VM_DEVICE void gdn_convolve(const GdnStepArgs& a, const GdnHead& h, const GdnTile& tile, GdnShared& sh) {
     int32_t i = (int32_t)thread_x();
     int32_t local_channels = 2 * a.k_dim + a.v_dim;
     if (i >= local_channels) return;
@@ -122,7 +122,7 @@ OPTI_DEVICE void gdn_convolve(const GdnStepArgs& a, const GdnHead& h, const GdnT
     }
 }
 
-OPTI_DEVICE void gdn_gates(const GdnStepArgs& a, const GdnHead& h, const GdnTile& tile, GdnShared& sh) {
+VM_DEVICE void gdn_gates(const GdnStepArgs& a, const GdnHead& h, const GdnTile& tile, GdnShared& sh) {
     int32_t t = (int32_t)thread_x();
     if (t >= tile.n) return;
     const float* row = a.proj + (size_t)(tile.t0 + t) * a.proj_stride + h.channels + a.v_heads * a.v_dim;
@@ -133,7 +133,7 @@ OPTI_DEVICE void gdn_gates(const GdnStepArgs& a, const GdnHead& h, const GdnTile
 }
 
 // L2-normalises q (then scales by 1/sqrt(Dk)) and k of the tile's tokens; one wave per vector.
-OPTI_DEVICE void gdn_normalize_qk(const GdnStepArgs& a, const GdnHead& h, const GdnTile& tile, GdnShared& sh) {
+VM_DEVICE void gdn_normalize_qk(const GdnStepArgs& a, const GdnHead& h, const GdnTile& tile, GdnShared& sh) {
     uint32_t lane = lane_id();
     float q_scale = 1.0f / __builtin_sqrtf((float)a.k_dim);
     for (int32_t task = (int32_t)wave_id(); task < 2 * tile.n; task += GDN_WAVES) {
@@ -141,7 +141,7 @@ OPTI_DEVICE void gdn_normalize_qk(const GdnStepArgs& a, const GdnHead& h, const 
         bool is_q = (task & 1) == 0;
         float4 (*vec)[GDN_KK_SPLIT][GDN_QUARTER_VECS] = is_q ? sh.q : sh.k;
         float x0 = (int32_t)lane < a.k_dim ? gdn_load_qk(vec, t, lane, h.rows) : 0.0f;
-        int32_t i1 = (int32_t)lane + OPTI_WAVE_SIZE;
+        int32_t i1 = (int32_t)lane + VM_WAVE_SIZE;
         float x1 = i1 < a.k_dim ? gdn_load_qk(vec, t, i1, h.rows) : 0.0f;
         float inv = 1.0f / __builtin_sqrtf(wave_sum(x0 * x0 + x1 * x1) + GDN_L2_EPS);
         float scale = is_q ? q_scale : 1.0f;
@@ -151,17 +151,17 @@ OPTI_DEVICE void gdn_normalize_qk(const GdnStepArgs& a, const GdnHead& h, const 
 }
 
 // Sum over the GDN_KK_SPLIT threads of a quad (every quad lane gets the total).
-OPTI_DEVICE float gdn_quad_sum(float x) {
-    x += dpp_move<OPTI_DPP_QUAD_PERM_XOR1>(x, 0.0f);
-    x += dpp_move<OPTI_DPP_QUAD_PERM_XOR2>(x, 0.0f);
+VM_DEVICE float gdn_quad_sum(float x) {
+    x += dpp_move<VM_DPP_QUAD_PERM_XOR1>(x, 0.0f);
+    x += dpp_move<VM_DPP_QUAD_PERM_XOR2>(x, 0.0f);
     return x;
 }
 
-OPTI_DEVICE float gdn_output_gate(int32_t gate, float z) {
+VM_DEVICE float gdn_output_gate(int32_t gate, float z) {
     return gate == GDN_GATE_SILU ? fast_silu(z) : gdn_sigmoid(z);
 }
 
-OPTI_KERNEL __launch_bounds__(GDN_BLOCK) void opti_gdn_step(const GdnStepArgs a) {
+VM_KERNEL __launch_bounds__(GDN_BLOCK) void vm_gdn_step(const GdnStepArgs a) {
     __shared__ GdnShared sh;
     GdnHead h;
     h.head = (int32_t)block_x();
@@ -236,7 +236,7 @@ OPTI_KERNEL __launch_bounds__(GDN_BLOCK) void opti_gdn_step(const GdnStepArgs a)
             }
             o = gdn_quad_sum(o);
 
-            if (a.snapshots != nullptr && token < OPTI_MAX_SNAPSHOTS && active) {
+            if (a.snapshots != nullptr && token < VM_MAX_SNAPSHOTS && active) {
                 float* snap = a.snapshots + ((size_t)token * a.v_heads + h.head) * head_state +
                               first_row * a.v_dim + col;
 #pragma unroll
@@ -263,7 +263,7 @@ OPTI_KERNEL __launch_bounds__(GDN_BLOCK) void opti_gdn_step(const GdnStepArgs a)
             }
             if (a.out_a8.q != nullptr) {
                 __syncthreads();
-                int32_t first = wave * OPTI_WAVE_SIZE;
+                int32_t first = wave * VM_WAVE_SIZE;
                 if (first < a.v_dim) {
                     int32_t valid = a8_valid_lanes(first, a.v_dim);
                     float y = (int32_t)lane < valid ? sh.y[buf][first + lane] : 0.0f;

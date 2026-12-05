@@ -3,7 +3,7 @@
     compare URL LOCAL.gguf REGEX   which matching tensors differ from the local model (same type)
     fetch   URL OUT.gguf REGEX     write the matching tensors to a patch file for `--patch`
 
-A patch file holds only tensors: `opti ... --patch OUT.gguf` replaces the model's tensors of the
+A patch file holds only tensors: `missile ... --patch OUT.gguf` replaces the model's tensors of the
 same name (e.g. the projections an ablation modified) and keeps everything else.
 
     PYTHONPATH=$REFS/ggml-org_llama.cpp/gguf-py $REFS/pyref/.venv/bin/python scripts/fetch_gguf_tensors.py \

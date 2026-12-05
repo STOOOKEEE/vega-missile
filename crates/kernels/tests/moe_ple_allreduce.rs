@@ -1,13 +1,13 @@
-//! Emulated `opti_allreduce2{,_inject}`: two "devices" (two host threads, two sets of host
+//! Emulated `vm_allreduce2{,_inject}`: two "devices" (two host threads, two sets of host
 //! buffers) exchange their partials through each other's receive buffers and flags.
 
 mod moe_ple_util;
 
 use std::thread;
 
-use opti_kernels::args::core::{StepInfo, MAX_T};
-use opti_kernels::args::moe_ple::{AllReduce2Args, AllReduce2InjectArgs, AllReduce2Link};
-use opti_kernels::emu;
+use missile_kernels::args::core::{StepInfo, MAX_T};
+use missile_kernels::args::moe_ple::{AllReduce2Args, AllReduce2InjectArgs, AllReduce2Link};
+use missile_kernels::emu;
 
 use moe_ple_util::{step_info, Rng};
 

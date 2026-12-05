@@ -298,6 +298,97 @@ dependencies = [
 ]
 
 [[package]]
+name = "missile-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "missile-engine",
+ "missile-gguf",
+ "missile-model",
+ "missile-quant",
+ "missile-tokenizer",
+]
+
+[[package]]
+name = "missile-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "missile-engine",
+ "missile-gguf",
+ "missile-hip",
+ "missile-kernels",
+ "missile-model",
+ "missile-quant",
+ "rayon",
+]
+
+[[package]]
+name = "missile-gguf"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "memmap2",
+ "tempfile",
+]
+
+[[package]]
+name = "missile-hip"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libloading",
+ "thiserror",
+]
+
+[[package]]
+name = "missile-kernels"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "half",
+ "missile-gguf",
+ "missile-hip",
+ "missile-kernels",
+ "missile-model",
+ "missile-quant",
+]
+
+[[package]]
+name = "missile-model"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "missile-gguf",
+ "missile-quant",
+ "serde_json",
+]
+
+[[package]]
+name = "missile-quant"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "missile-gguf",
+ "rayon",
+]
+
+[[package]]
+name = "missile-tokenizer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fancy-regex",
+ "missile-gguf",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -308,97 +399,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "opti-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "opti-engine",
- "opti-gguf",
- "opti-model",
- "opti-quant",
- "opti-tokenizer",
-]
-
-[[package]]
-name = "opti-engine"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "half",
- "opti-engine",
- "opti-gguf",
- "opti-hip",
- "opti-kernels",
- "opti-model",
- "opti-quant",
- "rayon",
-]
-
-[[package]]
-name = "opti-gguf"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "memmap2",
- "tempfile",
-]
-
-[[package]]
-name = "opti-hip"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "libloading",
- "thiserror",
-]
-
-[[package]]
-name = "opti-kernels"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cc",
- "half",
- "opti-gguf",
- "opti-hip",
- "opti-kernels",
- "opti-model",
- "opti-quant",
-]
-
-[[package]]
-name = "opti-model"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "opti-gguf",
- "opti-quant",
- "serde_json",
-]
-
-[[package]]
-name = "opti-quant"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "half",
- "opti-gguf",
- "rayon",
-]
-
-[[package]]
-name = "opti-tokenizer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "fancy-regex",
- "opti-gguf",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "proc-macro2"

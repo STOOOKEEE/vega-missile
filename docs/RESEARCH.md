@@ -76,7 +76,7 @@ Sources : configs HF ([Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B/raw/main
 | Q4_K_M (~4,9 bpw) | ~2,0 Go | ~400 tok/s | ~800 tok/s |
 | Q8_0 (8,5 bpw) | ~3,5 Go | ~230 tok/s | ~460 tok/s |
 
-Mesuré par `opti inspect` sur le vrai fichier ggml-org `Qwen4-35B-A3B-Q4_K_M` : **3,05 GiB lus par token**, et non ~2 Go. Ce fichier ne met en Q4_K que les experts ; les poids hors experts sont en Q8_0, et le Gated Residual en BF16. Plafond à 800 Go/s : 244 tok/s sur une carte, 489 sur deux. Le choix du GGUF compte donc autant que les kernels : requantifier les projections GDN, la tête et le GR en 4-5 bits fait gagner environ un tiers des octets, au prix de la qualité. C'est à mesurer (KLD) quand les cartes seront là.
+Mesuré par `missile inspect` sur le vrai fichier ggml-org `Qwen4-35B-A3B-Q4_K_M` : **3,05 GiB lus par token**, et non ~2 Go. Ce fichier ne met en Q4_K que les experts ; les poids hors experts sont en Q8_0, et le Gated Residual en BF16. Plafond à 800 Go/s : 244 tok/s sur une carte, 489 sur deux. Le choix du GGUF compte donc autant que les kernels : requantifier les projections GDN, la tête et le GR en 4-5 bits fait gagner environ un tiers des octets, au prix de la qualité. C'est à mesurer (KLD) quand les cartes seront là.
 
 En plus : l'état GDN f32 (30 × 32 têtes × 128 × 128 × 4 o = 63 Mo, lu et réécrit à chaque token, soit ~126 Mo/token) et le KV des 10 couches QSA.
 
@@ -137,7 +137,7 @@ Le projet V100 cité : **NInfer** ([geoffwatts/ninfer-v100](https://github.com/g
 
 Ce qui limite : (1) la vérification étroite coûte 1,6-1,9× un pas simple si le kernel n'est pas fait pour plusieurs colonnes ; (2) l'union des experts : 4 tokens lisent ~2,5× les experts d'un seul ; (3) l'état GDN doit pouvoir revenir en arrière (instantanés par token) ; (4) les allers-retours hôte (logits copiés, échantillonnage CPU sur 248K de vocabulaire).
 
-### 5.1 Profondeur MTP mesurée sur le vrai Qwen4-35B-A3B (opti, référence CPU)
+### 5.1 Profondeur MTP mesurée sur le vrai Qwen4-35B-A3B (missile, référence CPU)
 
 Q4_K_M ggml-org + `mtp-Qwen4-35B-A3B-Q8_0.gguf`, greedy, brouillons enchaînés jusqu'à 7 (la tête MTP est réutilisée à chaque profondeur). Acceptation conditionnelle (tous les brouillons précédents gardés) :
 
@@ -148,7 +148,7 @@ Q4_K_M ggml-org + `mtp-Qwen4-35B-A3B-Q8_0.gguf`, greedy, brouillons enchaînés 
 
 Modèle de coût sur MI50 (calculé) : vérifier `T` tokens lit les poids hors experts une fois mais `256·(1−(1−8/256)^T)` experts distincts par couche (8 → 58 pour T=8), soit ~1,25 / 1,5 / 1,74 / 2,6 pas pour T = 2 / 3 / 4 / 8 ; chaque brouillon MTP coûte ~0,2 pas (dont la tête de sortie de 248K tokens). Gain attendu : k=1 ×1,25-1,35, **k=2 ×1,13-1,38**, k=3 ×0,94-1,18, k=7 ×0,7 (plus lent que sans spéculatif). D'où : **k=2 par défaut**, tête de brouillon à vocabulaire réduit (brouillon ~0,08 pas → k=2 vers ×1,35-1,6), lookup n-gram en plus sur le texte répétitif.
 
-**Lookup + MTP mesuré** (même modèle, `opti generate --lookup --mtp … --draft 2`). Le lookup propose jusqu'à 7 tokens repris du contexte ; sans répétition, c'est le MTP k=2 qui prend le relais. Sur une édition de code (ajouter des annotations de type à une fonction de 13 lignes) : **4,55 tokens par passe**, 110 brouillons gardés sur 147. Acceptation par profondeur : d1 94 %, d2 72 %, d3 93 %, d4 86 %, d5-d6 100 %, d7 83 %. Sur ce genre de texte, une vérification de 8 tokens est donc rentable, alors qu'elle ne l'est pas avec le MTP seul.
+**Lookup + MTP mesuré** (même modèle, `missile generate --lookup --mtp … --draft 2`). Le lookup propose jusqu'à 7 tokens repris du contexte ; sans répétition, c'est le MTP k=2 qui prend le relais. Sur une édition de code (ajouter des annotations de type à une fonction de 13 lignes) : **4,55 tokens par passe**, 110 brouillons gardés sur 147. Acceptation par profondeur : d1 94 %, d2 72 %, d3 93 %, d4 86 %, d5-d6 100 %, d7 83 %. Sur ce genre de texte, une vérification de 8 tokens est donc rentable, alors qu'elle ne l'est pas avec le MTP seul.
 
 **Tête de brouillon à vocabulaire réduit mesurée** (même modèle, `--draft 3 --draft-vocab N`, fonction Fibonacci en Python, 96 tokens). Le MTP ne choisit que parmi les N premiers ids (les ids BPE suivent à peu près la fréquence) ; la vérification reste sur le vocabulaire complet, la sortie ne change donc pas.
 
@@ -158,7 +158,7 @@ Modèle de coût sur MI50 (calculé) : vérifier `T` tokens lit les poids hors e
 | 32 768 | 89 % | 58 % | 37 % | 2,59 |
 | 16 384 | 86 % | 62 % | 35 % | 2,59 |
 
-On perd ~5 % de tokens par passe, mais la projection du brouillon lit 7,6× moins d'octets (32K lignes au lieu de 248K). Estimation (non mesurée sur GPU) : le coût d'un brouillon passe de ~0,2 à ~0,08 pas, soit ~+20-25 % de débit pour k=2-3. `opti run --draft-vocab 32768` l'active.
+On perd ~5 % de tokens par passe, mais la projection du brouillon lit 7,6× moins d'octets (32K lignes au lieu de 248K). Estimation (non mesurée sur GPU) : le coût d'un brouillon passe de ~0,2 à ~0,08 pas, soit ~+20-25 % de débit pour k=2-3. `missile run --draft-vocab 32768` l'active.
 
 ## 5bis. Prompt processing (prefill)
 
@@ -166,7 +166,7 @@ Mesures publiques : Qwen4-35B-A3B sur 1 MI50 pp512 = 1152 (llama.cpp) / 861-1120
 
 Ce qui est transférable de RDNA4 sans matrix cores : (1) accumuler les sous-échelles Q4_K en **entier** et convertir une fois par super-bloc (la fin de calcul flottante prend 28 % des instructions de la tuile Q4_K int8 de llmx) ; (2) bannir tout débordement de registres (PR llama.cpp #25940 : ×1,9 sur Q6_K) ; (3) tuiles réglées par type et par taille de batch. Non transférable : WMMA, rocWMMA, hipBLASLt.
 
-Plan pour `opti`, par gain attendu (sources : llmx `DEVICE-TUNING.md`, reinstinct, furnace) :
+Plan pour `missile`, par gain attendu (sources : llmx `DEVICE-TUNING.md`, reinstinct, furnace) :
 1. **MoE groupé** : trier les tokens par expert puis un GEMM int8 par expert, chunk de 1024-2048 tokens pour dépasser ~18 lignes par expert (seuil où le calcul domine) : ×1,6-2,1.
 2. **Pipeline par couches sur les 2 cartes** pour le prefill (pas de tensor parallelism : trop de sommes sur PCIe 3.0), copies d'entrée asynchrones : ×1,6.
 3. **Tuile GEMM `v_dot4` 64×64**, ≤ 84 VGPR, LDS avec padding, sous-échelles en entier : tuiles int8 ×1,4 sur f16, +10-25 % de plus.
@@ -174,9 +174,9 @@ Plan pour `opti`, par gain attendu (sources : llmx `DEVICE-TUNING.md`, reinstinc
 5. Attention QSA en prefill qui ne lit que les clés choisies (×1,85 à 48K chez furnace).
 6. **GDN : garder la récurrence** (la forme par blocs WY n'apporte rien sans matrix cores, mesuré par llmx) ; elle pèse 3-5 % du prefill.
 
-**Fait dans `opti`** (point 3, plus les pas longs) : les kernels acceptent des pas de 1 à 64 tokens. Au-delà de 8 tokens, les projections W8/W4 passent par `opti_gemm` (tuile 64 lignes × 64 tokens, `sdot4`, LDS avec padding, 76 VGPR sans spill) ; les rares matrices F16/F32 (mixeurs du résidu, routeur) passent par paquets de 8 tokens dans le GEMV. Le prompt est donc traité par pas de 64 tokens. Restent à faire : MoE groupé par expert (point 1) et pipeline par couches (point 2). Aucun débit de prefill n'est mesuré (pas de GPU).
+**Fait dans `missile`** (point 3, plus les pas longs) : les kernels acceptent des pas de 1 à 64 tokens. Au-delà de 8 tokens, les projections W8/W4 passent par `vm_gemm` (tuile 64 lignes × 64 tokens, `sdot4`, LDS avec padding, 76 VGPR sans spill) ; les rares matrices F16/F32 (mixeurs du résidu, routeur) passent par paquets de 8 tokens dans le GEMV. Le prompt est donc traité par pas de 64 tokens. Restent à faire : MoE groupé par expert (point 1) et pipeline par couches (point 2). Aucun débit de prefill n'est mesuré (pas de GPU).
 
-## 6. Stratégie retenue pour `opti`
+## 6. Stratégie retenue pour `missile`
 
 Par gain attendu décroissant :
 
@@ -218,7 +218,7 @@ Les portes apprises sont minuscules : g_s ≈ ±3 %, g_m ≈ 0,15 %, γ ≈ 0,1 
 
 **Coût calculé** (octets lus par token, GGUF Q4_K_M ggml-org) : le cœur pèse 1,01 Gio sur 3,05. T=2 → 4,05 Gio (×1,33), T=3 → 5,06 Gio (×1,66). Le décodage est limité par la bande passante, donc sans brouillon : −25 % (T=2) et −40 % (T=3). En TP 2, il faut aussi 2 sommes entre cartes de plus par couche et par passe (80 → 144 par token à T=3). On ne peut pas fusionner les passes, puisque la passe p a besoin de la sortie de la passe p−1.
 
-**Mesuré dans `opti`** (référence CPU, `opti generate --loop DIR`, vrai Q4_K_M + MTP Q8_0, prompt Fibonacci, 96 tokens) :
+**Mesuré dans `missile`** (référence CPU, `missile generate --loop DIR`, vrai Q4_K_M + MTP Q8_0, prompt Fibonacci, 96 tokens) :
 
 | Config | Tokens / passe (MTP k=3) | d1 | d2 | d3 |
 |---|---|---|---|---|
@@ -241,7 +241,7 @@ La tête MTP d'origine reste aussi bonne sur le modèle bouclé : la sortie fina
 
 Le Q8_0 ne coûte donc que ~8 % de vitesse et tient sur les 2 cartes (17 Gio chacune). C'est la précision la plus proche du FP8 des auteurs de la boucle, mais le contexte maximal devient 512K (§10).
 
-**NLL mesuré sur notre Q4** (`opti score`, textes `tests/score/`, référence CPU) :
+**NLL mesuré sur notre Q4** (`missile score`, textes `tests/score/`, référence CPU) :
 
 | | Code (462 tokens) | Maths (521 tokens) |
 |---|---|---|
@@ -251,7 +251,7 @@ Le Q8_0 ne coûte donc que ~8 % de vitesse et tient sur les 2 cartes (17 Gio cha
 
 La boucle tourne sur le Q4 sans rien casser ; elle aide un peu sur le texte de maths et ne change rien sur le code. Les auteurs mesurent −0,0076 nat sur leurs propres données de validation (proches de celles d'entraînement). Deux textes que j'ai écrits, c'est trop peu pour conclure à un gain réel : il faudra les vrais benchmarks (LiveCodeBench, AIME) sur les MI50.
 
-**Dans le moteur GPU** (`opti run/bench --loop DIR`) : un kernel `opti_loop_mix` (RMS par flux et mélange, 15 VGPR), des projections de rang 128 en f16 dans le GEMV, une mémoire par passe. Vérifié en émulation :
+**Dans le moteur GPU** (`missile run/bench --loop DIR`) : un kernel `vm_loop_mix` (RMS par flux et mélange, 15 VGPR), des projections de rang 128 en f16 dans le GEMV, une mémoire par passe. Vérifié en émulation :
 - portes fermées : bit pour bit égal au moteur sans boucle ;
 - pas de 1 contre pas de 4 et 12 : mêmes logits ;
 - 2 cartes : 1 % d'écart ;
@@ -264,7 +264,7 @@ Source : [OBLITERATUS/Qwen4-35B-A3B-OBLITERATED](https://huggingface.co/OBLITERA
 
 **Ce qui change vraiment** : j'ai comparé octet par octet leur Q8_0 au nôtre (`scripts/fetch_gguf_tensors.py compare`). Seuls `ssm_out`, `attn_output`, `ffn_down_shexp`, `ffn_down_exps` des couches 6 à 39 et `output.weight` diffèrent ; les couches 3 et 5 et les projections d'entrée sont identiques. Mêmes formes, même architecture : **même vitesse**, à format égal. Leur propre Q4_K_M ne suit pas le même mélange de types que celui de ggml-org : les parties denses y sont en Q4_K au lieu de Q8_0/BF16, soit 2,47 Gio lus par token au lieu de 3,11. Il est plus rapide mais moins précis ; je ne le recommande pas tel quel.
 
-**Dans `opti`** : `--patch FICHIER.gguf` remplace des tenseurs par nom. `fetch_gguf_tensors.py fetch` télécharge seulement les 103 tenseurs modifiés de leur Q8_0 (10 Go au lieu de 55) et les applique sur notre Q4_K_M.
+**Dans `missile`** : `--patch FICHIER.gguf` remplace des tenseurs par nom. `fetch_gguf_tensors.py fetch` télécharge seulement les 103 tenseurs modifiés de leur Q8_0 (10 Go au lieu de 55) et les applique sur notre Q4_K_M.
 
 **NLL mesuré** (CPU, `tests/score/`, plus bas = mieux) :
 
@@ -282,7 +282,7 @@ Source : [OBLITERATUS/Qwen4-35B-A3B-OBLITERATED](https://huggingface.co/OBLITERA
 
 Qwen4-35B-A3B est entraîné pour 1 048 576 tokens (RoPE θ = 1e7, pas de YaRN). Sur une RTX 4090 avec llama.cpp (UD-Q4_K_XL, KV q8_0, experts en partie en RAM), un test de 3 aiguilles (10/50/90 %) plus un calcul passe à 100 % jusqu'à 256K tokens de prompt. Le décodage y passe de 58 à 42 tok/s (de 30K à 256K) et le prefill reste plat (~850 tok/s).
 
-**Dans `opti`.** Rien n'est limité en dur : `--context N` réserve N positions, et les indices du cache sont en 64 bits. Les clés brutes de l'indexeur QSA sont devenues un anneau de `ratio − 1 + MAX_T` lignes (67 au lieu de N). Il suffit puisqu'un bloc ne relit que ses propres 4 tokens : 5 Gio de moins par carte à 1M. Le moteur affiche la mémoire réellement réservée par carte au chargement.
+**Dans `missile`.** Rien n'est limité en dur : `--context N` réserve N positions, et les indices du cache sont en 64 bits. Les clés brutes de l'indexeur QSA sont devenues un anneau de `ratio − 1 + MAX_T` lignes (67 au lieu de N). Il suffit puisqu'un bloc ne relit que ses propres 4 tokens : 5 Gio de moins par carte à 1M. Le moteur affiche la mémoire réellement réservée par carte au chargement.
 
 **Mémoire par carte en TP 2 (calculée, à vérifier au chargement)**. Par token de contexte et par couche QSA : K+V f16 1 Kio, plus 128 o de clés de blocs. Il y a 10 couches QSA, plus celle de la tête MTP, plus 8 avec la boucle T=3.
 
@@ -296,4 +296,4 @@ Donc : **1M tokens en Q4_K_M** ; 512K en Q4 + boucle ou en Q8_0 ; 256K en Q8_0 +
 
 **Vitesse à long contexte (calculée)** : à chaque token, l'indexeur relit les clés de tous les blocs (128 dimensions f32, un bloc pour 4 tokens, 10 couches), en entier sur chaque carte. Ça fait 0,04 Gio par token à 32K, 0,31 Gio à 256K et 1,25 Gio à 1M, à comparer à ~1,55 Gio de poids par carte. Le décodage devrait donc tomber à ~85 % de sa vitesse à 256K et ~55 % à 1M. Deux optimisations à faire : clés de blocs en f16 (÷2), et répartir les blocs entre les 2 cartes (chaque carte garde ses meilleurs candidats, puis on fusionne) pour un ÷2 de plus, soit ~85 % à 1M. Le prefill est peu touché : le score des blocs coûte ~1,3 GFLOP par token à 1M, contre ~6 pour les poids.
 
-**Test de rappel** : `opti needle MODEL --gpus 0,1 --context 1048576 --lengths 32768,262144,524288,1000000`. Le texte de remplissage est synthétique, avec 3 codes secrets à 10/50/90 % de la profondeur ; la question demande les 3 codes et 17 × 23. La commande affiche le rappel, le prefill et le décodage. `--save-prompts DIR --prompts-only` écrit les mêmes prompts pour d'autres moteurs (llama.cpp, `opti generate --raw`). Rien n'est mesuré sur GPU.
+**Test de rappel** : `missile needle MODEL --gpus 0,1 --context 1048576 --lengths 32768,262144,524288,1000000`. Le texte de remplissage est synthétique, avec 3 codes secrets à 10/50/90 % de la profondeur ; la question demande les 3 codes et 17 × 23. La commande affiche le rappel, le prefill et le décodage. `--save-prompts DIR --prompts-only` écrit les mêmes prompts pour d'autres moteurs (llama.cpp, `missile generate --raw`). Rien n'est mesuré sur GPU.

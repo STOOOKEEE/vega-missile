@@ -1,4 +1,4 @@
-//! `opti_gdn_step` in CPU emulation against `opti_model::gdn::step`: outputs, A8, the state
+//! `vm_gdn_step` in CPU emulation against `missile_model::gdn::step`: outputs, A8, the state
 //! after every launch and the per-token snapshots (steps of at most `MAX_SNAPSHOTS` tokens),
 //! for T = 1 steps, speculative-sized and prompt-sized steps.
 
@@ -8,11 +8,11 @@ mod util;
 use std::ptr;
 
 use anyhow::Result;
-use opti_kernels::args::core::{StepInfo, MAX_SNAPSHOTS};
-use opti_kernels::args::gdn_attn::{gdn_conv_slots, GdnStepArgs, GDN_GATE_SIGMOID, GDN_GATE_SILU};
-use opti_kernels::emu;
-use opti_model::gdn::{self, GdnDims, GdnState, GdnWeights, OutputGate};
-use opti_model::tensor::Projection;
+use missile_kernels::args::core::{StepInfo, MAX_SNAPSHOTS};
+use missile_kernels::args::gdn_attn::{gdn_conv_slots, GdnStepArgs, GDN_GATE_SIGMOID, GDN_GATE_SILU};
+use missile_kernels::emu;
+use missile_model::gdn::{self, GdnDims, GdnState, GdnWeights, OutputGate};
+use missile_model::tensor::Projection;
 use util::{assert_close, f32_bytes, f32_matrix, HostA8, Rng};
 
 /// Outputs and states are f32 end to end; differences come from summation order and the

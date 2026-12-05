@@ -5,11 +5,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use opti_gguf::GgufModel;
-use opti_tokenizer::Tokenizer;
+use missile_gguf::GgufModel;
+use missile_tokenizer::Tokenizer;
 use serde::Deserialize;
 
-const GGUF_ENV: &str = "OPTI_QWEN4_GGUF";
+const GGUF_ENV: &str = "VM_QWEN4_GGUF";
 const DEFAULT_GGUF: &str = "../../../refs/ggufhdr/q8_1.gguf";
 const FIXTURE: &str = "tests/fixtures/reference.json";
 const PERF_TARGET_TOKENS: usize = 100_000;

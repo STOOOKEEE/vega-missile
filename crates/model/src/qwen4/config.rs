@@ -1,7 +1,7 @@
 //! `qwen4exp` hyper-parameters (Qwen4-35B-A3B, Qwen3.8-Flash-Next) read from GGUF metadata.
 
 use anyhow::{bail, ensure, Result};
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 use crate::gdn::{GdnDims, OutputGate};
 

@@ -5,15 +5,15 @@
 // ---------------------------------------------------------------------------------------
 // Mixture of experts
 // ---------------------------------------------------------------------------------------
-// opti_moe_route: one wave per token, grid T (blocks past n_tokens exit).
+// vm_moe_route: one wave per token, grid T (blocks past n_tokens exit).
 #define MOE_ROUTE_BLOCK 64
 #define MOE_ROUTE_SLOTS 8   // router logits held per lane
 #define MOE_MAX_EXPERTS (MOE_ROUTE_SLOTS * MOE_ROUTE_BLOCK)
-// opti_moe_gate_up: grid (h_stride / MOE_GATE_UP_ROWS, k + 1); each block computes
+// vm_moe_gate_up: grid (h_stride / MOE_GATE_UP_ROWS, k + 1); each block computes
 // MOE_GATE_UP_ROWS rows of h (two A8 blocks) of one expert slot for every token.
 #define MOE_GATE_UP_BLOCK 256
 #define MOE_GATE_UP_ROWS 64
-// opti_moe_down: one wave per output row, grid ceil(n_embd / MOE_DOWN_ROWS).
+// vm_moe_down: one wave per output row, grid ceil(n_embd / MOE_DOWN_ROWS).
 #define MOE_DOWN_BLOCK 256
 #define MOE_DOWN_ROWS (MOE_DOWN_BLOCK / 64)
 
@@ -66,7 +66,7 @@ static_assert(sizeof(MoeDownArgs) == 144, "MoeDownArgs layout");
 #define PLE_DILATION 3
 // History reach plus a full step: rows written by a rolled-back speculative step never alias
 // the history rows a later step reads.
-#define PLE_RING_ROWS ((PLE_CONV_TAPS - 1) * PLE_DILATION + OPTI_MAX_T)
+#define PLE_RING_ROWS ((PLE_CONV_TAPS - 1) * PLE_DILATION + VM_MAX_T)
 
 struct PleMixArgs {
     const StepInfo* step;
@@ -94,8 +94,8 @@ static_assert(sizeof(PleMixArgs) == 80, "PleMixArgs layout");
 // epoch_offset (strictly increasing along each card's stream, so every call site may share
 // the same buffers); the receive buffer used is the epoch's parity.
 struct AllReduce2Link {
-    float* peer_recv;         // peer's receive buffer [2][OPTI_MAX_T][n] (peer pointer)
-    const float* recv;        // own receive buffer [2][OPTI_MAX_T][n]
+    float* peer_recv;         // peer's receive buffer [2][VM_MAX_T][n] (peer pointer)
+    const float* recv;        // own receive buffer [2][VM_MAX_T][n]
     uint32_t* peer_flags;     // peer's flags [blocks] (peer pointer)
     const uint32_t* flags;    // own flags [blocks], zeroed once
     uint32_t epoch_stride;    // calls per step

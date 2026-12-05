@@ -42,19 +42,19 @@ typedef int32_t int4 __attribute__((ext_vector_type(4)));
 #define __constant__
 #define __forceinline__ inline
 #define __launch_bounds__(max_threads)
-#define OPTI_MIN_WAVES_PER_EU(min_waves)
-#define OPTI_KERNEL
-#define OPTI_DEVICE static inline
+#define VM_MIN_WAVES_PER_EU(min_waves)
+#define VM_KERNEL
+#define VM_DEVICE static inline
 
-#define OPTI_WAVE_SIZE 64
-#define OPTI_LDS_BYTES 65536
+#define VM_WAVE_SIZE 64
+#define VM_LDS_BYTES 65536
 
 // ---------------------------------------------------------------------------------------
 // Emulator state (shared by every emulated device)
 // ---------------------------------------------------------------------------------------
-namespace opti_emu {
+namespace vm_emu {
 
-constexpr uint32_t kWaveSize = OPTI_WAVE_SIZE;
+constexpr uint32_t kWaveSize = VM_WAVE_SIZE;
 constexpr uint32_t kMaxBlockThreads = 1024;
 constexpr uint32_t kMaxWaves = kMaxBlockThreads / kWaveSize;
 
@@ -178,101 +178,101 @@ inline T lane_or(const Wave& wave, uint32_t src, T fallback) {
     return lane_live(wave, src) ? lane_value<T>(wave, src) : fallback;
 }
 
-}  // namespace opti_emu
+}  // namespace vm_emu
 
 // ---------------------------------------------------------------------------------------
 // Thread / block indices
 // ---------------------------------------------------------------------------------------
-OPTI_DEVICE uint32_t thread_x() { return opti_emu::current->thread.x; }
-OPTI_DEVICE uint32_t thread_y() { return opti_emu::current->thread.y; }
-OPTI_DEVICE uint32_t thread_z() { return opti_emu::current->thread.z; }
-OPTI_DEVICE uint32_t block_x() { return opti_emu::current->block.x; }
-OPTI_DEVICE uint32_t block_y() { return opti_emu::current->block.y; }
-OPTI_DEVICE uint32_t block_z() { return opti_emu::current->block.z; }
-OPTI_DEVICE uint32_t block_dim_x() { return opti_emu::current->block_dim.x; }
-OPTI_DEVICE uint32_t block_dim_y() { return opti_emu::current->block_dim.y; }
-OPTI_DEVICE uint32_t block_dim_z() { return opti_emu::current->block_dim.z; }
-OPTI_DEVICE uint32_t grid_dim_x() { return opti_emu::current->grid_dim.x; }
-OPTI_DEVICE uint32_t grid_dim_y() { return opti_emu::current->grid_dim.y; }
-OPTI_DEVICE uint32_t grid_dim_z() { return opti_emu::current->grid_dim.z; }
-OPTI_DEVICE uint32_t global_thread_x() { return block_x() * block_dim_x() + thread_x(); }
+VM_DEVICE uint32_t thread_x() { return vm_emu::current->thread.x; }
+VM_DEVICE uint32_t thread_y() { return vm_emu::current->thread.y; }
+VM_DEVICE uint32_t thread_z() { return vm_emu::current->thread.z; }
+VM_DEVICE uint32_t block_x() { return vm_emu::current->block.x; }
+VM_DEVICE uint32_t block_y() { return vm_emu::current->block.y; }
+VM_DEVICE uint32_t block_z() { return vm_emu::current->block.z; }
+VM_DEVICE uint32_t block_dim_x() { return vm_emu::current->block_dim.x; }
+VM_DEVICE uint32_t block_dim_y() { return vm_emu::current->block_dim.y; }
+VM_DEVICE uint32_t block_dim_z() { return vm_emu::current->block_dim.z; }
+VM_DEVICE uint32_t grid_dim_x() { return vm_emu::current->grid_dim.x; }
+VM_DEVICE uint32_t grid_dim_y() { return vm_emu::current->grid_dim.y; }
+VM_DEVICE uint32_t grid_dim_z() { return vm_emu::current->grid_dim.z; }
+VM_DEVICE uint32_t global_thread_x() { return block_x() * block_dim_x() + thread_x(); }
 
 // ---------------------------------------------------------------------------------------
 // Barriers and fences
 // ---------------------------------------------------------------------------------------
-OPTI_DEVICE void __syncthreads() { opti_emu::current->block_ctx->barrier.arrive_and_wait(); }
-OPTI_DEVICE void fence_device() { std::atomic_thread_fence(std::memory_order_seq_cst); }
-OPTI_DEVICE void fence_system() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+VM_DEVICE void __syncthreads() { vm_emu::current->block_ctx->barrier.arrive_and_wait(); }
+VM_DEVICE void fence_device() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+VM_DEVICE void fence_system() { std::atomic_thread_fence(std::memory_order_seq_cst); }
 
 // ---------------------------------------------------------------------------------------
 // Bit casts
 // ---------------------------------------------------------------------------------------
-OPTI_DEVICE uint32_t as_uint(float x) { return __builtin_bit_cast(uint32_t, x); }
-OPTI_DEVICE int32_t as_int(float x) { return __builtin_bit_cast(int32_t, x); }
-OPTI_DEVICE float as_float(uint32_t x) { return __builtin_bit_cast(float, x); }
-OPTI_DEVICE float as_float(int32_t x) { return __builtin_bit_cast(float, x); }
+VM_DEVICE uint32_t as_uint(float x) { return __builtin_bit_cast(uint32_t, x); }
+VM_DEVICE int32_t as_int(float x) { return __builtin_bit_cast(int32_t, x); }
+VM_DEVICE float as_float(uint32_t x) { return __builtin_bit_cast(float, x); }
+VM_DEVICE float as_float(int32_t x) { return __builtin_bit_cast(float, x); }
 
 // ---------------------------------------------------------------------------------------
 // Wave64 helpers
 // ---------------------------------------------------------------------------------------
-OPTI_DEVICE uint32_t lane_id() { return opti_emu::current->lane; }
-OPTI_DEVICE uint32_t wave_id() { return thread_x() / OPTI_WAVE_SIZE; }
+VM_DEVICE uint32_t lane_id() { return vm_emu::current->lane; }
+VM_DEVICE uint32_t wave_id() { return thread_x() / VM_WAVE_SIZE; }
 
 template <typename T>
-OPTI_DEVICE T opti_emu_first_live(T x) {
-    return opti_emu::wave_exchange(x, [](const opti_emu::Wave& wave) {
+VM_DEVICE T vm_emu_first_live(T x) {
+    return vm_emu::wave_exchange(x, [](const vm_emu::Wave& wave) {
         uint32_t lane = 0;
-        while (!opti_emu::lane_live(wave, lane)) ++lane;
-        return opti_emu::lane_value<T>(wave, lane);
+        while (!vm_emu::lane_live(wave, lane)) ++lane;
+        return vm_emu::lane_value<T>(wave, lane);
     });
 }
 template <typename T>
-OPTI_DEVICE T opti_emu_read_lane(T x, uint32_t lane) {
-    return opti_emu::wave_exchange(x, [lane](const opti_emu::Wave& wave) {
-        return opti_emu::lane_or(wave, lane % OPTI_WAVE_SIZE, T{});
+VM_DEVICE T vm_emu_read_lane(T x, uint32_t lane) {
+    return vm_emu::wave_exchange(x, [lane](const vm_emu::Wave& wave) {
+        return vm_emu::lane_or(wave, lane % VM_WAVE_SIZE, T{});
     });
 }
 
-OPTI_DEVICE int32_t wave_uniform(int32_t x) { return opti_emu_first_live(x); }
-OPTI_DEVICE float wave_uniform(float x) { return opti_emu_first_live(x); }
-OPTI_DEVICE int32_t wave_read_lane(int32_t x, uint32_t lane) { return opti_emu_read_lane(x, lane); }
-OPTI_DEVICE float wave_read_lane(float x, uint32_t lane) { return opti_emu_read_lane(x, lane); }
+VM_DEVICE int32_t wave_uniform(int32_t x) { return vm_emu_first_live(x); }
+VM_DEVICE float wave_uniform(float x) { return vm_emu_first_live(x); }
+VM_DEVICE int32_t wave_read_lane(int32_t x, uint32_t lane) { return vm_emu_read_lane(x, lane); }
+VM_DEVICE float wave_read_lane(float x, uint32_t lane) { return vm_emu_read_lane(x, lane); }
 
 // ds_bpermute: the source lane is taken modulo 64; an inactive source reads 0.
-OPTI_DEVICE int32_t wave_shuffle(int32_t x, uint32_t src_lane) {
-    const uint32_t src = src_lane % OPTI_WAVE_SIZE;
-    return opti_emu::wave_exchange(x, [src](const opti_emu::Wave& wave) {
-        return opti_emu::lane_or(wave, src, int32_t{0});
+VM_DEVICE int32_t wave_shuffle(int32_t x, uint32_t src_lane) {
+    const uint32_t src = src_lane % VM_WAVE_SIZE;
+    return vm_emu::wave_exchange(x, [src](const vm_emu::Wave& wave) {
+        return vm_emu::lane_or(wave, src, int32_t{0});
     });
 }
-OPTI_DEVICE float wave_shuffle(float x, uint32_t src_lane) {
+VM_DEVICE float wave_shuffle(float x, uint32_t src_lane) {
     return as_float(wave_shuffle(as_int(x), src_lane));
 }
-OPTI_DEVICE float wave_shuffle_xor(float x, uint32_t mask) { return wave_shuffle(x, lane_id() ^ mask); }
+VM_DEVICE float wave_shuffle_xor(float x, uint32_t mask) { return wave_shuffle(x, lane_id() ^ mask); }
 
-#define OPTI_SWIZZLE_BITMODE_AND_ALL 0x1f
+#define VM_SWIZZLE_BITMODE_AND_ALL 0x1f
 template <int XOR_MASK>
-OPTI_DEVICE int32_t swizzle_xor(int32_t x) {
+VM_DEVICE int32_t swizzle_xor(int32_t x) {
     static_assert(XOR_MASK > 0 && XOR_MASK < 32, "ds_swizzle xor works within 32 lanes");
     return wave_shuffle(x, lane_id() ^ XOR_MASK);
 }
 template <int XOR_MASK>
-OPTI_DEVICE float swizzle_xor(float x) {
+VM_DEVICE float swizzle_xor(float x) {
     return as_float(swizzle_xor<XOR_MASK>(as_int(x)));
 }
 
-#define OPTI_DPP_QUAD_PERM_XOR1 0xb1
-#define OPTI_DPP_QUAD_PERM_XOR2 0x4e
-#define OPTI_DPP_ROW_HALF_MIRROR 0x141
-#define OPTI_DPP_ROW_MIRROR 0x140
-#define OPTI_DPP_ROW_BCAST15 0x142
-#define OPTI_DPP_ROW_BCAST31 0x143
-#define OPTI_DPP_ALL_ROWS 0xf
-#define OPTI_DPP_ALL_BANKS 0xf
-#define OPTI_DPP_ODD_ROWS 0xa
-#define OPTI_DPP_UPPER_ROWS 0xc
+#define VM_DPP_QUAD_PERM_XOR1 0xb1
+#define VM_DPP_QUAD_PERM_XOR2 0x4e
+#define VM_DPP_ROW_HALF_MIRROR 0x141
+#define VM_DPP_ROW_MIRROR 0x140
+#define VM_DPP_ROW_BCAST15 0x142
+#define VM_DPP_ROW_BCAST31 0x143
+#define VM_DPP_ALL_ROWS 0xf
+#define VM_DPP_ALL_BANKS 0xf
+#define VM_DPP_ODD_ROWS 0xa
+#define VM_DPP_UPPER_ROWS 0xc
 
-namespace opti_emu {
+namespace vm_emu {
 
 constexpr uint32_t kDppRowSize = 16;
 constexpr uint32_t kDppHalfRowSize = 8;
@@ -310,32 +310,32 @@ constexpr int dpp_source(int ctrl, uint32_t lane) {
         case kDppWaveRol1: return (l + 1) % static_cast<int>(kWaveSize);
         case kDppWaveShr1: return l >= 1 ? l - 1 : kDppNoSource;
         case kDppWaveRor1: return (l + static_cast<int>(kWaveSize) - 1) % static_cast<int>(kWaveSize);
-        case OPTI_DPP_ROW_MIRROR: return row_base | (row_len - 1 - in_row);
-        case OPTI_DPP_ROW_HALF_MIRROR: {
+        case VM_DPP_ROW_MIRROR: return row_base | (row_len - 1 - in_row);
+        case VM_DPP_ROW_HALF_MIRROR: {
             const int half = static_cast<int>(kDppHalfRowSize);
             return (l & ~(half - 1)) | (half - 1 - (l & (half - 1)));
         }
-        case OPTI_DPP_ROW_BCAST15: return row_base > 0 ? row_base - 1 : kDppNoSource;
-        case OPTI_DPP_ROW_BCAST31: return row_base >= 2 * row_len ? 2 * row_len - 1 : kDppNoSource;
+        case VM_DPP_ROW_BCAST15: return row_base > 0 ? row_base - 1 : kDppNoSource;
+        case VM_DPP_ROW_BCAST31: return row_base >= 2 * row_len ? 2 * row_len - 1 : kDppNoSource;
         default: return kDppNoSource;
     }
 }
 
-}  // namespace opti_emu
+}  // namespace vm_emu
 
 // Lanes outside ROW_MASK, or whose source is invalid or inactive, get `identity`.
-template <int CTRL, int ROW_MASK = OPTI_DPP_ALL_ROWS>
-OPTI_DEVICE int32_t dpp_move(int32_t x, int32_t identity) {
+template <int CTRL, int ROW_MASK = VM_DPP_ALL_ROWS>
+VM_DEVICE int32_t dpp_move(int32_t x, int32_t identity) {
     const uint32_t lane = lane_id();
-    const bool row_enabled = (ROW_MASK >> (lane / opti_emu::kDppRowSize)) & 1;
-    const int src = opti_emu::dpp_source(CTRL, lane);
-    return opti_emu::wave_exchange(x, [=](const opti_emu::Wave& wave) {
-        if (!row_enabled || src == opti_emu::kDppNoSource) return identity;
-        return opti_emu::lane_or(wave, static_cast<uint32_t>(src), identity);
+    const bool row_enabled = (ROW_MASK >> (lane / vm_emu::kDppRowSize)) & 1;
+    const int src = vm_emu::dpp_source(CTRL, lane);
+    return vm_emu::wave_exchange(x, [=](const vm_emu::Wave& wave) {
+        if (!row_enabled || src == vm_emu::kDppNoSource) return identity;
+        return vm_emu::lane_or(wave, static_cast<uint32_t>(src), identity);
     });
 }
-template <int CTRL, int ROW_MASK = OPTI_DPP_ALL_ROWS>
-OPTI_DEVICE float dpp_move(float x, float identity) {
+template <int CTRL, int ROW_MASK = VM_DPP_ALL_ROWS>
+VM_DEVICE float dpp_move(float x, float identity) {
     return as_float(dpp_move<CTRL, ROW_MASK>(as_int(x), as_int(identity)));
 }
 
@@ -348,23 +348,23 @@ struct OpMax {
 
 // Same result as the DPP reduction of gfx906.h (summation order may differ in rounding).
 template <typename Op, typename T>
-OPTI_DEVICE T wave_reduce(T x, T identity) {
-    return opti_emu::wave_exchange(x, [identity](const opti_emu::Wave& wave) {
+VM_DEVICE T wave_reduce(T x, T identity) {
+    return vm_emu::wave_exchange(x, [identity](const vm_emu::Wave& wave) {
         Op op;
         T acc = identity;
-        for (uint32_t lane = 0; lane < opti_emu::kWaveSize; ++lane)
-            if (opti_emu::lane_live(wave, lane)) acc = op.apply(acc, opti_emu::lane_value<T>(wave, lane));
+        for (uint32_t lane = 0; lane < vm_emu::kWaveSize; ++lane)
+            if (vm_emu::lane_live(wave, lane)) acc = op.apply(acc, vm_emu::lane_value<T>(wave, lane));
         return acc;
     });
 }
-OPTI_DEVICE float wave_sum(float x) { return wave_reduce<OpSum>(x, 0.0f); }
-OPTI_DEVICE int32_t wave_sum(int32_t x) { return wave_reduce<OpSum>(x, 0); }
-OPTI_DEVICE float wave_max(float x) { return wave_reduce<OpMax>(x, -__builtin_inff()); }
+VM_DEVICE float wave_sum(float x) { return wave_reduce<OpSum>(x, 0.0f); }
+VM_DEVICE int32_t wave_sum(int32_t x) { return wave_reduce<OpSum>(x, 0); }
+VM_DEVICE float wave_max(float x) { return wave_reduce<OpMax>(x, -__builtin_inff()); }
 
 // ---------------------------------------------------------------------------------------
 // Dot products
 // ---------------------------------------------------------------------------------------
-OPTI_DEVICE int32_t dot4_i8(int32_t a, int32_t b, int32_t acc) {
+VM_DEVICE int32_t dot4_i8(int32_t a, int32_t b, int32_t acc) {
     constexpr int kBytes = 4;
     constexpr int kBitsPerByte = 8;
     for (int k = 0; k < kBytes; ++k) {
@@ -374,7 +374,7 @@ OPTI_DEVICE int32_t dot4_i8(int32_t a, int32_t b, int32_t acc) {
     }
     return acc;
 }
-OPTI_DEVICE float dot2_f16(half2 a, half2 b, float acc) {
+VM_DEVICE float dot2_f16(half2 a, half2 b, float acc) {
     return acc + static_cast<float>(a.x) * static_cast<float>(b.x) +
            static_cast<float>(a.y) * static_cast<float>(b.y);
 }
@@ -382,42 +382,42 @@ OPTI_DEVICE float dot2_f16(half2 a, half2 b, float acc) {
 // ---------------------------------------------------------------------------------------
 // Fast math (libm stands in for the hardware approximations)
 // ---------------------------------------------------------------------------------------
-#define OPTI_LOG2E 1.4426950408889634f
-#define OPTI_LN2 0.6931471805599453f
-OPTI_DEVICE float fast_rsqrt(float x) { return 1.0f / std::sqrt(x); }
-OPTI_DEVICE float fast_rcp(float x) { return 1.0f / x; }
-OPTI_DEVICE float fast_exp2(float x) { return std::exp2(x); }
-OPTI_DEVICE float fast_exp(float x) { return fast_exp2(x * OPTI_LOG2E); }
-OPTI_DEVICE float fast_log2(float x) { return std::log2(x); }
-OPTI_DEVICE float fast_log(float x) { return fast_log2(x) * OPTI_LN2; }
-OPTI_DEVICE float fast_sigmoid(float x) { return fast_rcp(1.0f + fast_exp(-x)); }
-OPTI_DEVICE float fast_silu(float x) { return x * fast_sigmoid(x); }
+#define VM_LOG2E 1.4426950408889634f
+#define VM_LN2 0.6931471805599453f
+VM_DEVICE float fast_rsqrt(float x) { return 1.0f / std::sqrt(x); }
+VM_DEVICE float fast_rcp(float x) { return 1.0f / x; }
+VM_DEVICE float fast_exp2(float x) { return std::exp2(x); }
+VM_DEVICE float fast_exp(float x) { return fast_exp2(x * VM_LOG2E); }
+VM_DEVICE float fast_log2(float x) { return std::log2(x); }
+VM_DEVICE float fast_log(float x) { return fast_log2(x) * VM_LN2; }
+VM_DEVICE float fast_sigmoid(float x) { return fast_rcp(1.0f + fast_exp(-x)); }
+VM_DEVICE float fast_silu(float x) { return x * fast_sigmoid(x); }
 
 // ---------------------------------------------------------------------------------------
 // f16 / bf16 conversions
 // ---------------------------------------------------------------------------------------
-#define OPTI_BF16_SHIFT 16
-#define OPTI_BF16_ROUND_BIAS 0x7fffu
-#define OPTI_F32_EXP_MASK 0x7f800000u
-#define OPTI_F32_MANTISSA_MASK 0x007fffffu
-#define OPTI_BF16_QUIET_NAN 0x7fc0u
+#define VM_BF16_SHIFT 16
+#define VM_BF16_ROUND_BIAS 0x7fffu
+#define VM_F32_EXP_MASK 0x7f800000u
+#define VM_F32_MANTISSA_MASK 0x007fffffu
+#define VM_BF16_QUIET_NAN 0x7fc0u
 
-OPTI_DEVICE float f16_to_f32(half x) { return (float)x; }
-OPTI_DEVICE half f32_to_f16(float x) { return (half)x; }
-OPTI_DEVICE half f16_from_bits(uint16_t bits) { return __builtin_bit_cast(half, bits); }
-OPTI_DEVICE float bf16_to_f32(bf16 x) { return as_float((uint32_t)x << OPTI_BF16_SHIFT); }
-OPTI_DEVICE bf16 f32_to_bf16(float x) {
+VM_DEVICE float f16_to_f32(half x) { return (float)x; }
+VM_DEVICE half f32_to_f16(float x) { return (half)x; }
+VM_DEVICE half f16_from_bits(uint16_t bits) { return __builtin_bit_cast(half, bits); }
+VM_DEVICE float bf16_to_f32(bf16 x) { return as_float((uint32_t)x << VM_BF16_SHIFT); }
+VM_DEVICE bf16 f32_to_bf16(float x) {
     uint32_t bits = as_uint(x);
-    bool is_nan = (bits & OPTI_F32_EXP_MASK) == OPTI_F32_EXP_MASK && (bits & OPTI_F32_MANTISSA_MASK);
-    if (is_nan) return OPTI_BF16_QUIET_NAN;
-    uint32_t lsb = (bits >> OPTI_BF16_SHIFT) & 1u;
-    return (bf16)((bits + OPTI_BF16_ROUND_BIAS + lsb) >> OPTI_BF16_SHIFT);
+    bool is_nan = (bits & VM_F32_EXP_MASK) == VM_F32_EXP_MASK && (bits & VM_F32_MANTISSA_MASK);
+    if (is_nan) return VM_BF16_QUIET_NAN;
+    uint32_t lsb = (bits >> VM_BF16_SHIFT) & 1u;
+    return (bf16)((bits + VM_BF16_ROUND_BIAS + lsb) >> VM_BF16_SHIFT);
 }
 
 // ---------------------------------------------------------------------------------------
 // Global atomics
 // ---------------------------------------------------------------------------------------
-namespace opti_emu {
+namespace vm_emu {
 template <typename T, typename Update>
 inline T atomic_update(T* p, Update update) {
     T old = __atomic_load_n(p, __ATOMIC_RELAXED);
@@ -425,23 +425,23 @@ inline T atomic_update(T* p, Update update) {
     }
     return old;
 }
-}  // namespace opti_emu
+}  // namespace vm_emu
 
-OPTI_DEVICE float atomic_add(float* p, float v) {
+VM_DEVICE float atomic_add(float* p, float v) {
     uint32_t* bits = reinterpret_cast<uint32_t*>(p);
-    return as_float(opti_emu::atomic_update(bits, [v](uint32_t old) { return as_uint(as_float(old) + v); }));
+    return as_float(vm_emu::atomic_update(bits, [v](uint32_t old) { return as_uint(as_float(old) + v); }));
 }
-OPTI_DEVICE uint32_t atomic_add(uint32_t* p, uint32_t v) { return __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
-OPTI_DEVICE int32_t atomic_add(int32_t* p, int32_t v) { return __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
-OPTI_DEVICE uint32_t atomic_max(uint32_t* p, uint32_t v) {
-    return opti_emu::atomic_update(p, [v](uint32_t old) { return old > v ? old : v; });
+VM_DEVICE uint32_t atomic_add(uint32_t* p, uint32_t v) { return __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+VM_DEVICE int32_t atomic_add(int32_t* p, int32_t v) { return __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+VM_DEVICE uint32_t atomic_max(uint32_t* p, uint32_t v) {
+    return vm_emu::atomic_update(p, [v](uint32_t old) { return old > v ? old : v; });
 }
-OPTI_DEVICE void flag_store_release(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+VM_DEVICE void flag_store_release(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 // Yields so that a kernel spinning on a flag lets the other threads of its block and the
 // peer emulated device progress.
-OPTI_DEVICE uint32_t flag_load_acquire(const uint32_t* p) {
+VM_DEVICE uint32_t flag_load_acquire(const uint32_t* p) {
     const uint32_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-    opti_emu::fiber_yield();
+    vm_emu::fiber_yield();
     std::this_thread::yield();
     return v;
 }
@@ -450,6 +450,6 @@ OPTI_DEVICE uint32_t flag_load_acquire(const uint32_t* p) {
 // Non-temporal memory access (plain on the host)
 // ---------------------------------------------------------------------------------------
 template <typename T>
-OPTI_DEVICE T load_nontemporal(const T* p) { return *p; }
+VM_DEVICE T load_nontemporal(const T* p) { return *p; }
 template <typename T>
-OPTI_DEVICE void store_nontemporal(T* p, T v) { *p = v; }
+VM_DEVICE void store_nontemporal(T* p, T v) { *p = v; }

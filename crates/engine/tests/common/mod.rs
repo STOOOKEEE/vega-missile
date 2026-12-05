@@ -4,9 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use opti_engine::gpu::Gpu;
-use opti_engine::hybrid::engine::HybridEngine;
-use opti_gguf::GgufModel;
+use missile_engine::gpu::Gpu;
+use missile_engine::hybrid::engine::HybridEngine;
+use missile_gguf::GgufModel;
 
 pub const CAPACITY: usize = 64;
 /// Vocabulary of the `-v4k` fixtures (`scripts/shrink_vocab.py`).

@@ -1,4 +1,4 @@
-# opti — moteur d'inférence Rust + HIP pour 2× AMD MI50
+# Vega Missile — moteur d'inférence Rust + HIP pour 2× AMD MI50
 
 État courant du projet. Historique et décisions : [`docs/DEVLOG.md`](docs/DEVLOG.md). Analyse matériel/modèles : [`docs/RESEARCH.md`](docs/RESEARCH.md). Contrats entre crates : [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
@@ -22,7 +22,7 @@ crates/model       configs + forward de référence CPU (oracle des kernels)
 crates/hip         runtime HIP dynamique + RAII
 crates/kernels     build.rs → code object gfx906 embarqué
 crates/engine      exécution GPU : arch.rs (Qwen4 / Qwen3.8 dense), hybrid/ (poids, kernels, pas, MTP, génération)
-crates/cli         binaire `opti`
+crates/cli         binaire `missile`
 kernels/           sources HIP (.hip) + include/gfx906.h
 scripts/           génération des fixtures (petits Qwen4 / Qwen3.5 aléatoires + logits HF)
 docs/              RESEARCH, ARCHITECTURE, DEVLOG
@@ -33,7 +33,7 @@ docs/              RESEARCH, ARCHITECTURE, DEVLOG
 ```bash
 cargo build --release                      # tout (le code object gfx906 est compilé si un clang AMDGPU est trouvé)
 cargo test                                 # tests (certains attendent les fixtures ci-dessous)
-OPTI_HIP_CLANG=/opt/rocm/llvm/bin/clang cargo build --release   # sur la machine MI50
+MISSILE_HIP_CLANG=/opt/rocm/llvm/bin/clang cargo build --release   # sur la machine MI50
 scripts/kernel_report.sh                   # VGPR/SGPR/occupation de chaque kernel, sans GPU
 
 # fixtures (HF transformers main + convertisseur llama.cpp), avec PY="PYTHONPATH=../refs/ggml-org_llama.cpp/gguf-py ../refs/pyref/.venv/bin/python" :
@@ -44,20 +44,20 @@ $PY scripts/make_loop_fixture.py REFS/loopedqwen CKPT MLX_DIR   # sorties de ré
 $PY scripts/shrink_vocab.py IN OUT         # vocabulaire réduit à 4096 → fichiers *-v4k.gguf des tests émulés
 
 # CPU (référence) et GPU :
-opti inspect MODEL.gguf                                      # types, octets lus par token
-opti generate MODEL.gguf -p "..." [--mtp MTP.gguf --draft 2 --lookup --draft-vocab 32768]  # référence CPU
-opti generate QWEN4.gguf -p "..." --loop ADAPTER_DIR             # Looped-Qwen4 (cœur L12..27 × T), référence CPU (aussi `opti run/bench --loop`)
-opti score MODEL.gguf --file TEXTE [--loop DIR] [--patch P.gguf]   # NLL moyen d'un texte (tests/score/*.txt)
-opti needle MODEL.gguf --gpus 0,1 --context 1048576 --lengths 32768,262144,1000000   # rappel long contexte (3 aiguilles + calcul) et vitesse
-opti needle MODEL.gguf --lengths 600 --save-prompts DIR --prompts-only   # écrit les prompts (pour `generate --raw` ou un autre moteur)
+missile inspect MODEL.gguf                                      # types, octets lus par token
+missile generate MODEL.gguf -p "..." [--mtp MTP.gguf --draft 2 --lookup --draft-vocab 32768]  # référence CPU
+missile generate QWEN4.gguf -p "..." --loop ADAPTER_DIR             # Looped-Qwen4 (cœur L12..27 × T), référence CPU (aussi `missile run/bench --loop`)
+missile score MODEL.gguf --file TEXTE [--loop DIR] [--patch P.gguf]   # NLL moyen d'un texte (tests/score/*.txt)
+missile needle MODEL.gguf --gpus 0,1 --context 1048576 --lengths 32768,262144,1000000   # rappel long contexte (3 aiguilles + calcul) et vitesse
+missile needle MODEL.gguf --lengths 600 --save-prompts DIR --prompts-only   # écrit les prompts (pour `generate --raw` ou un autre moteur)
 # --patch P.gguf (generate/score/run/bench/needle) : remplace des tenseurs par nom (ex. version « abliterated »)
 $PY scripts/fetch_gguf_tensors.py fetch URL P.gguf REGEX      # télécharge seulement certains tenseurs d'un GGUF distant
 $PY scripts/fetch_gguf_tensors.py compare URL LOCAL.gguf REGEX   # quels tenseurs diffèrent du modèle local
-opti run MODEL.gguf --gpus 0,1 -p "..." [--mtp MTP.gguf]      # MI50 (TP 2 cartes)
-opti bench MODEL.gguf --gpus 0,1 [--mtp MTP.gguf]             # prefill + décodage tok/s
-cargo test -p opti-engine --release --test qwen4_emulated -- --test-threads=1    # moteur émulé, Qwen4 (~15 min)
-cargo test -p opti-engine --release --test qwen35_emulated -- --test-threads=1   # moteur émulé, Qwen3.8 (~8 min)
-cargo test -p opti-engine --release --test qwen4_loop_emulated -- --test-threads=1  # moteur émulé, Looped-Qwen4
+missile run MODEL.gguf --gpus 0,1 -p "..." [--mtp MTP.gguf]      # MI50 (TP 2 cartes)
+missile bench MODEL.gguf --gpus 0,1 [--mtp MTP.gguf]             # prefill + décodage tok/s
+cargo test -p missile-engine --release --test qwen4_emulated -- --test-threads=1    # moteur émulé, Qwen4 (~15 min)
+cargo test -p missile-engine --release --test qwen35_emulated -- --test-threads=1   # moteur émulé, Qwen3.8 (~8 min)
+cargo test -p missile-engine --release --test qwen4_loop_emulated -- --test-threads=1  # moteur émulé, Looped-Qwen4
 ```
 
 Mise en route sur la machine MI50 : [`docs/MI50-SETUP.md`](docs/MI50-SETUP.md).
@@ -65,7 +65,7 @@ Mise en route sur la machine MI50 : [`docs/MI50-SETUP.md`](docs/MI50-SETUP.md).
 ## Conventions
 
 - Une crate = une responsabilité ; modules courts ; constantes nommées ; aucune erreur avalée.
-- Toute ressource GPU passe par un type RAII de `opti-hip`.
+- Toute ressource GPU passe par un type RAII de `missile-hip`.
 - Chaque kernel GPU a un équivalent dans la référence CPU et un test qui compare les deux (sur la machine GPU).
 - Pas de commit sans demande explicite ; branche de travail `feat/rust-engine`.
 
@@ -75,7 +75,7 @@ Mise en route sur la machine MI50 : [`docs/MI50-SETUP.md`](docs/MI50-SETUP.md).
 - **Kernels gfx906** : pas de 1 à 64 tokens, GEMV pour le décodage, GEMM en tuiles pour le prefill ; chacun testé en émulation, aucun spill.
 - **Moteur GPU** (`hybrid`) : Qwen4-35B-A3B et Qwen3.8-27B, 1 ou 2 cartes (TP), prefill par pas de 64, vérification spéculative (MTP, lookup) avec retour arrière GDN, brouillon à vocabulaire réduit, graphes HIP, échantillonnage ; tout testé en émulation (référence CPU + moteur contre lui-même).
 - **Looped-Qwen4** : référence CPU et moteur GPU (`--loop`), ponts validés contre le plugin vLLM, MTP compatible (mesuré) ; voir `docs/RESEARCH.md` §8.
-- **Variantes et long contexte** : `--patch` applique les tenseurs modifiés d'une version « abliterated » (§9, contrôle Q8_0 à mesurer) ; contexte jusqu'à 1M en Q4_K_M (§10), test de rappel `opti needle`.
-- **Prochaine étape** : renommer le projet en **Vega Missile** (binaire `missile`, crates `missile-*`, kernels `vm_`), dépôt https://github.com/STOOOKEEE/vega-missile.
+- **Variantes et long contexte** : `--patch` applique les tenseurs modifiés d'une version « abliterated » (§9, contrôle Q8_0 à mesurer) ; contexte jusqu'à 1M en Q4_K_M (§10), test de rappel `missile needle`.
+- **Dépôt** : https://github.com/STOOOKEEE/vega-missile (branche `feat/rust-engine`). Binaire `missile`, crates `missile-*`, kernels préfixés `vm_` / `VM_`.
 - **Pas encore fait** : MoE groupé par expert et pipeline par couches pour le prefill, Qwen3.8-Flash-Next (il faut des kernels IQ2/IQ3 ou des experts sur CPU pour tenir en 64 Go), serveur HTTP.
 - Les MI50 ne sont pas montées (le serveur `pve` ne les voit pas) : **rien n'a tourné sur un vrai GPU**, aucun chiffre de vitesse n'est mesuré.

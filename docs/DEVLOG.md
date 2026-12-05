@@ -111,3 +111,17 @@ Tests émulés contre la référence CPU (`crates/engine/tests/qwen4_emulated.rs
 - Le test « moteur bouclé contre référence CPU » échouait (médiane 4,6 %, pic 26 %), avec des portes 10 fois plus ouvertes que les vraies : les 3 passes amplifient le bruit A8. Pour séparer bruit et bug, ajout de deux tests exacts : portes fermées = moteur sans boucle (0,0), et pas multiples = pas de 1 (4e-7). Le test contre le CPU garde une borne adaptée (médiane 8 %).
 - Le téléchargement par plages restait bloqué sans erreur sur une connexion figée : délai de 60 s et 5 essais.
 - Le 1er fichier d'un GGUF découpé de ggml-org fait 11 Mo, moins que le premier morceau lu : on accepte une réponse plus courte en fin de fichier, et l'architecture est lue dans la partie 1.
+
+## 2026-12-05 — Le projet s'appelle Vega Missile
+
+**Quoi.** `opti` devient **Vega Missile** (dépôt https://github.com/STOOOKEEE/vega-missile) :
+- binaire `missile` (`missile run`, `missile bench`, `missile needle`…) ;
+- crates `missile-*` ;
+- kernels et macros préfixés `vm_` / `VM_` (en-têtes `kernels/include/vm.h`, `vm_args.h`) ;
+- variable `MISSILE_HIP_CLANG` (ex-`OPTI_HIP_CLANG`).
+
+Les entrées précédentes de ce journal gardent l'ancien nom (`opti`).
+
+**Pourquoi.** La puce des MI50 s'appelle Vega 20, et Vega est aussi la fusée de l'ESA. Le nom est libre sur crates.io et sur GitHub.
+
+**Cheminement.** Remplacements à frontière de mot (`\bopti\b`, `opti_`, `OPTI_`) pour ne pas toucher `Option` ni `optimal`. Les identifiants de crates (`opti_model`…) sont traités avant le préfixe des kernels. Contrôles : le code object gfx906 contient bien les 23 kernels `vm_*`, clippy est propre et les tests passent.

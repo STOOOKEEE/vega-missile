@@ -2,15 +2,15 @@
 //! PLE and the vocabulary head (docs/KERNELS.md).
 
 use anyhow::{bail, ensure, Result};
-use opti_kernels::args::core::{
+use missile_kernels::args::core::{
     ArgmaxArgs, GemmArgs, GemvArgs, GroupNormQuantArgs, HcInjectArgs, HcUpMixArgs, Mat, QuantizeA8Args, StepInfo, TopkArgs, A8, FORMAT_W4, FORMAT_W8,
     GEMV_MAX_T, MAX_SNAPSHOTS, QBLOCK, TOPK_MAX_K,
 };
-use opti_kernels::args::gdn_attn::{
+use missile_kernels::args::gdn_attn::{
     gdn_conv_slots, qsa_buffers, AttnDecodeArgs, AttnMergeArgs, AttnPrepArgs, GdnStepArgs, QsaIndexArgs, QsaSelectArgs, GDN_GATE_SIGMOID, GDN_GATE_SILU,
 };
-use opti_kernels::args::moe_ple::{AllReduce2InjectArgs, AllReduce2Link, MoeDownArgs, MoeGateUpArgs, MoeRouteArgs, PleMixArgs};
-use opti_model::gdn::OutputGate;
+use missile_kernels::args::moe_ple::{AllReduce2InjectArgs, AllReduce2Link, MoeDownArgs, MoeGateUpArgs, MoeRouteArgs, PleMixArgs};
+use missile_model::gdn::OutputGate;
 
 use super::buffers::LayerMemory;
 use super::exchange::ALLREDUCE_BLOCKS;

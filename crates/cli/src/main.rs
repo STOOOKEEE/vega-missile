@@ -1,4 +1,4 @@
-//! `opti`: inspect GGUF files, generate on the CPU reference, run and benchmark on MI50 GPUs.
+//! `missile`: inspect GGUF files, generate on the CPU reference, run and benchmark on MI50 GPUs.
 
 mod chat;
 mod cpu;
@@ -12,11 +12,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "opti", about = "Qwen4 / Qwen3.8 inference for AMD MI50 (gfx906)")]
+#[command(name = "missile", about = "Vega Missile: Qwen4 / Qwen3.8 inference for AMD MI50 (gfx906)")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

@@ -1,9 +1,9 @@
 //! Device buffers of one shard: activations of a step and per-layer memory.
 
 use anyhow::Result;
-use opti_kernels::args::core::{topk_parts, MAX_SNAPSHOTS, MAX_T, TOPK_MAX_K};
-use opti_kernels::args::gdn_attn::{attn_split_for, gdn_conv_slots, qsa_buffers, QSA_DENSE};
-use opti_kernels::args::moe_ple::{moe_h_stride, PLE_RING_ROWS};
+use missile_kernels::args::core::{topk_parts, MAX_SNAPSHOTS, MAX_T, TOPK_MAX_K};
+use missile_kernels::args::gdn_attn::{attn_split_for, gdn_conv_slots, qsa_buffers, QSA_DENSE};
+use missile_kernels::args::moe_ple::{moe_h_stride, PLE_RING_ROWS};
 use super::upload::{DevFfn, DevMixer, DevRead, DevWeights};
 use crate::arch::ArchDims;
 use crate::device::{DevA8, DevBytes, DevF32, DevI32};

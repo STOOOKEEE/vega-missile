@@ -1,11 +1,11 @@
 [package]
-name = "opti-model"
+name = "missile-model"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-opti-gguf = { workspace = true }
-opti-quant = { workspace = true }
+missile-gguf = { workspace = true }
+missile-quant = { workspace = true }
 serde_json = { workspace = true }

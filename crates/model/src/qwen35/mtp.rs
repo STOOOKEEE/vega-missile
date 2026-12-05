@@ -6,7 +6,7 @@
 //! A further draft step reads the block's own normed row as `h`.
 
 use anyhow::{ensure, Result};
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 use super::attention::KvCache;
 use super::model::{LayerState, Qwen35Model, StepOutput};

@@ -1,10 +1,10 @@
-// opti_group_norm_quant: per-group RMS norm with gain, output in f32 and A8.
-#include "include/opti.h"
+// vm_group_norm_quant: per-group RMS norm with gain, output in f32 and A8.
+#include "include/vm.h"
 
 #define NORM_BLOCK 256
 
 // Grid (groups, T); group_size % 32 == 0.
-OPTI_KERNEL __launch_bounds__(NORM_BLOCK) void opti_group_norm_quant(const GroupNormQuantArgs a) {
+VM_KERNEL __launch_bounds__(NORM_BLOCK) void vm_group_norm_quant(const GroupNormQuantArgs a) {
     const int32_t t = (int32_t)block_y();
     if (t >= a.step->n_tokens) return;
     const int32_t g = a.group_size;
@@ -23,7 +23,7 @@ OPTI_KERNEL __launch_bounds__(NORM_BLOCK) void opti_group_norm_quant(const Group
             v = x[c] * inv_rms * a.gain[gain_first + c];
             a.xn[first + c] = v;
         }
-        const int32_t wave_first = base + (int32_t)(wave_id() * OPTI_WAVE_SIZE);
+        const int32_t wave_first = base + (int32_t)(wave_id() * VM_WAVE_SIZE);
         a8_store_wave(a.xq, first + wave_first, a8_valid_lanes(wave_first, g), v);
     }
 }

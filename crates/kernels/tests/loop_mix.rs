@@ -1,12 +1,12 @@
-//! `opti_loop_mix` in CPU emulation against the formula of the Looped-Qwen4 bridges.
+//! `vm_loop_mix` in CPU emulation against the formula of the Looped-Qwen4 bridges.
 
 mod core_util;
 
 use anyhow::Result;
 use core_util::{assert_close, step, Rng};
-use opti_kernels::args::core::MAX_T;
-use opti_kernels::args::loop_mix::LoopMixArgs;
-use opti_kernels::emu;
+use missile_kernels::args::core::MAX_T;
+use missile_kernels::args::loop_mix::LoopMixArgs;
+use missile_kernels::emu;
 
 const HC: usize = 4;
 /// Not a multiple of the block size: the last pass over a stream is partial.

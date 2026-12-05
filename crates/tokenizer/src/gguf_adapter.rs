@@ -1,7 +1,7 @@
 //! Construction from GGUF metadata (`tokenizer.ggml.*`).
 
 use anyhow::{ensure, Context, Result};
-use opti_gguf::GgufModel;
+use missile_gguf::GgufModel;
 
 use crate::Tokenizer;
 

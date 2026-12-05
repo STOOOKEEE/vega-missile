@@ -7,41 +7,41 @@ use super::{token_grid, Kernel, LaunchDims};
 /// `GdnStepArgs.gate` values.
 pub const GDN_GATE_SIGMOID: i32 = 0;
 pub const GDN_GATE_SILU: i32 = 1;
-/// Block size of `opti_gdn_step` (grid: `v_heads` blocks).
+/// Block size of `vm_gdn_step` (grid: `v_heads` blocks).
 pub const GDN_BLOCK: u32 = 512;
-/// Largest `k_dim` / `v_dim` of `opti_gdn_step`.
+/// Largest `k_dim` / `v_dim` of `vm_gdn_step`.
 pub const GDN_MAX_DIM: usize = 128;
 
-/// Conv ring length needed by `opti_gdn_step` for a kernel of `conv_kernel` taps: the
+/// Conv ring length needed by `vm_gdn_step` for a kernel of `conv_kernel` taps: the
 /// history plus a full step, so the slots written by a rolled-back speculative step never
 /// alias the history the next step reads.
 pub fn gdn_conv_slots(conv_kernel: usize) -> usize {
     conv_kernel - 1 + MAX_T
 }
 
-/// Block size of `opti_attn_prep` (grid: `(n_head + 2 * n_head_kv, T)`).
+/// Block size of `vm_attn_prep` (grid: `(n_head + 2 * n_head_kv, T)`).
 pub const ATTN_PREP_BLOCK: u32 = 64;
-/// Block size and compressed blocks per workgroup of `opti_qsa_index`.
+/// Block size and compressed blocks per workgroup of `vm_qsa_index`.
 pub const QSA_INDEX_BLOCK: u32 = 256;
 pub const QSA_TILE_BLOCKS: u32 = 32;
-/// Block size of `opti_qsa_select` (grid: `T`).
+/// Block size of `vm_qsa_select` (grid: `T`).
 pub const QSA_SELECT_BLOCK: u32 = 512;
-/// Block size of `opti_attn_decode` (grid: `(n_head_kv * n_split, T)`).
+/// Block size of `vm_attn_decode` (grid: `(n_head_kv * n_split, T)`).
 pub const ATTN_DECODE_BLOCK: u32 = 256;
-/// Block size of `opti_attn_merge` (grid: `(ceil(n_head * head_dim / block), T)`).
+/// Block size of `vm_attn_merge` (grid: `(ceil(n_head * head_dim / block), T)`).
 pub const ATTN_MERGE_BLOCK: u32 = 256;
 /// Floats per decode partial beyond the `head_dim` accumulators (`m`, `l`).
 pub const ATTN_PARTIAL_EXTRA: usize = 2;
 /// `QsaSelectArgs.n_sel` value of a dense (unselected) token.
 pub const QSA_DENSE: i32 = -1;
 
-/// Keys one `opti_attn_decode` split should cover: enough work per workgroup to amortise
+/// Keys one `vm_attn_decode` split should cover: enough work per workgroup to amortise
 /// the final merge, few enough that a short context still fills the GPU.
 pub const ATTN_KEYS_PER_SPLIT: usize = 64;
 /// Upper bound of `n_split`.
 pub const ATTN_MAX_SPLIT: usize = 64;
 
-/// `n_split` of `opti_attn_decode` for at most `max_keys` attended keys per token. A QSA layer
+/// `n_split` of `vm_attn_decode` for at most `max_keys` attended keys per token. A QSA layer
 /// attends to at most `budget + ratio` keys whatever the context (dense below that), so
 /// `attn_split_for(budget + ratio)` is a constant that a recorded graph can keep.
 pub fn attn_split_for(max_keys: usize) -> i32 {
@@ -221,7 +221,7 @@ pub struct AttnDecodeArgs {
 pub struct AttnMergeArgs {
     pub step: *const StepInfo,
     pub partial: *const f32,
-    /// Gate source, the `qkv` of `opti_attn_prep`.
+    /// Gate source, the `qkv` of `vm_attn_prep`.
     pub qkv: *const f32,
     pub out: *mut f32,
     pub out_a8: A8,
@@ -236,7 +236,7 @@ fn count(n: i32) -> u32 {
 }
 
 impl Kernel for GdnStepArgs {
-    const NAME: &'static str = "opti_gdn_step";
+    const NAME: &'static str = "vm_gdn_step";
 
     fn launch_dims(&self) -> LaunchDims {
         ([count(self.v_heads), 1, 1], [GDN_BLOCK, 1, 1])
@@ -244,7 +244,7 @@ impl Kernel for GdnStepArgs {
 }
 
 impl Kernel for AttnPrepArgs {
-    const NAME: &'static str = "opti_attn_prep";
+    const NAME: &'static str = "vm_attn_prep";
 
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
@@ -256,7 +256,7 @@ impl Kernel for AttnPrepArgs {
 }
 
 impl Kernel for QsaIndexArgs {
-    const NAME: &'static str = "opti_qsa_index";
+    const NAME: &'static str = "vm_qsa_index";
 
     fn launch_dims(&self) -> LaunchDims {
         let tiles = count(self.max_blocks).div_ceil(QSA_TILE_BLOCKS);
@@ -265,7 +265,7 @@ impl Kernel for QsaIndexArgs {
 }
 
 impl Kernel for QsaSelectArgs {
-    const NAME: &'static str = "opti_qsa_select";
+    const NAME: &'static str = "vm_qsa_select";
 
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
@@ -277,7 +277,7 @@ impl Kernel for QsaSelectArgs {
 }
 
 impl Kernel for AttnDecodeArgs {
-    const NAME: &'static str = "opti_attn_decode";
+    const NAME: &'static str = "vm_attn_decode";
 
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)
@@ -289,7 +289,7 @@ impl Kernel for AttnDecodeArgs {
 }
 
 impl Kernel for AttnMergeArgs {
-    const NAME: &'static str = "opti_attn_merge";
+    const NAME: &'static str = "vm_attn_merge";
 
     fn launch_dims(&self) -> LaunchDims {
         self.launch_dims_for(MAX_T)

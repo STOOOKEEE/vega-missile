@@ -32,10 +32,10 @@ pub(crate) fn token_grid(tokens: usize) -> u32 {
     tokens as u32
 }
 
-/// Block size `opti_smoke_axpy` is compiled for (`SMOKE_AXPY_BLOCK` in smoke.hip).
+/// Block size `vm_smoke_axpy` is compiled for (`SMOKE_AXPY_BLOCK` in smoke.hip).
 pub const SMOKE_AXPY_BLOCK: u32 = 256;
 
-/// Arguments of `opti_smoke_axpy` (`struct SmokeAxpyArgs` in smoke.hip); device pointers.
+/// Arguments of `vm_smoke_axpy` (`struct SmokeAxpyArgs` in smoke.hip); device pointers.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct SmokeAxpyArgs {
@@ -54,7 +54,7 @@ pub struct SmokeAxpyArgs {
 }
 
 impl Kernel for SmokeAxpyArgs {
-    const NAME: &'static str = "opti_smoke_axpy";
+    const NAME: &'static str = "vm_smoke_axpy";
     fn launch_dims(&self) -> LaunchDims {
         let blocks = self.n.div_ceil(SMOKE_AXPY_BLOCK);
         ([blocks, 1, 1], [SMOKE_AXPY_BLOCK, 1, 1])

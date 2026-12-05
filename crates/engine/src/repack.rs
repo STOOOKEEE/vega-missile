@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Result};
 use half::f16;
-use opti_gguf::GgmlType;
+use missile_gguf::GgmlType;
 
 /// Elements per quantisation block of the device formats.
 pub const QBLOCK: usize = 32;
@@ -101,7 +101,7 @@ impl DeviceMatrix {
         let groups = Q4_K_SUPER / QBLOCK;
         for (sb, block) in data.as_chunks::<Q4_K_BLOCK_BYTES>().0.iter().enumerate() {
             let (r, s) = (sb / supers_per_row, sb % supers_per_row);
-            let affine = opti_quant::q4_k_affine(block);
+            let affine = missile_quant::q4_k_affine(block);
             for g in 0..groups {
                 let col = s * Q4_K_SUPER + g * QBLOCK;
                 let scale_index = (r * cols + col) / QBLOCK;
@@ -117,7 +117,7 @@ impl DeviceMatrix {
 
     fn from_float(ty: GgmlType, data: &[u8], rows: usize, cols: usize, format: Format) -> Result<Self> {
         let mut values = vec![0.0f32; rows * cols];
-        opti_quant::dequantize(ty, data, &mut values)?;
+        missile_quant::dequantize(ty, data, &mut values)?;
         let mut m = Self::empty(format, rows, cols);
         m.codes = match format {
             Format::F16 => values.iter().flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes()).collect(),
@@ -129,7 +129,7 @@ impl DeviceMatrix {
     fn requantized(ty: GgmlType, data: &[u8], rows: usize, cols: usize) -> Result<Self> {
         ensure!(cols.is_multiple_of(QBLOCK), "{ty}: {cols} columns not a multiple of {QBLOCK}");
         let mut values = vec![0.0f32; rows * cols];
-        opti_quant::dequantize(ty, data, &mut values)?;
+        missile_quant::dequantize(ty, data, &mut values)?;
         Ok(Self::quantize_w8(&values, rows, cols))
     }
 
@@ -331,7 +331,7 @@ mod tests {
 
     fn reference(ty: GgmlType, data: &[u8], rows: usize, cols: usize) -> Vec<f32> {
         let mut v = vec![0.0; rows * cols];
-        opti_quant::dequantize(ty, data, &mut v).expect("dequantize");
+        missile_quant::dequantize(ty, data, &mut v).expect("dequantize");
         v
     }
 
@@ -339,7 +339,7 @@ mod tests {
     fn q8_0_repack_is_exact() {
         let (rows, cols) = (3, 2048);
         let mut data = Vec::new();
-        opti_quant::quantize_q8_0(&random(rows * cols, 1), &mut data);
+        missile_quant::quantize_q8_0(&random(rows * cols, 1), &mut data);
         let m = DeviceMatrix::from_gguf(GgmlType::Q8_0, &data, rows, cols).expect("repack");
         assert_eq!(m.stride, cols + QBLOCK);
         let want = reference(GgmlType::Q8_0, &data, rows, cols);
@@ -371,7 +371,7 @@ mod tests {
     fn select_and_concat_keep_rows() {
         let (rows, cols) = (4, 64);
         let mut data = Vec::new();
-        opti_quant::quantize_q8_0(&random(rows * cols, 3), &mut data);
+        missile_quant::quantize_q8_0(&random(rows * cols, 3), &mut data);
         let m = DeviceMatrix::from_gguf(GgmlType::Q8_0, &data, rows, cols).expect("repack");
         let picked = m.select_rows(&[3, 1]);
         assert_eq!(picked.row(0), m.row(3));
@@ -384,7 +384,7 @@ mod tests {
     fn column_ranges_keep_values() {
         let (rows, cols) = (2, 128);
         let mut data = Vec::new();
-        opti_quant::quantize_q8_0(&random(rows * cols, 9), &mut data);
+        missile_quant::quantize_q8_0(&random(rows * cols, 9), &mut data);
         let m = DeviceMatrix::from_gguf(GgmlType::Q8_0, &data, rows, cols).expect("repack");
         let sliced = m.select_cols(&[0..32, 96..128]).expect("slice");
         let (full, part) = (m.row(1), sliced.row(1));
