@@ -76,7 +76,8 @@ where
             }
             true
         })?;
-        if let Some(cache) = cache.as_mut().filter(|_| ctx.tokens.len() > prompt.len()) {
+        // Kept only if a later prompt could continue it exactly (not after a prompt-split switch).
+        if let Some(cache) = cache.as_mut().filter(|_| ctx.tokens.len() > prompt.len() && model.reads_as_prompt(&ctx.state)) {
             store(cache, scope, ctx);
         }
         Ok(GenerationOutcome { reason, cached_tokens })

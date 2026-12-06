@@ -89,9 +89,19 @@ fn run_generator(generator: &dyn Generator, request: &GenerationRequest) -> (Vec
     (tokens, outcome.cached_tokens)
 }
 
+/// Where turn 2 of [`check_prefix_resume`] resumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    /// After turn 1's reply: the snapshot taken at the end of the generation.
+    AfterReply,
+    /// Only after turn 1's prompt: the model reads generated tokens differently from prompt
+    /// tokens (prompt-split loop), so the end-of-generation state cannot seed a prompt.
+    AfterPrompt,
+}
+
 /// A two-turn conversation (and a branch after turn 1's prompt) on a prefix-cached generator
 /// gives exactly the tokens of cold runs, resuming from the expected snapshots.
-pub fn check_prefix_resume<M>(make: impl Fn() -> M, ids: &[u32])
+pub fn check_prefix_resume<M>(make: impl Fn() -> M, ids: &[u32], resume: Resume)
 where
     M: CausalModel + Send,
     M::State: Clone + StateBytes + Send,
@@ -106,7 +116,11 @@ where
     let extra = &ids[TURN1_PROMPT..TURN1_PROMPT + TURN2_EXTRA];
     let turn2 = generation_request([&turn1.prompt[..], &reply, extra].concat());
     let (resumed, saved) = run_generator(&cached, &turn2);
-    assert_eq!(saved, TURN1_PROMPT + TURN_NEW, "turn 2 resumes after turn 1's reply");
+    let expected = match resume {
+        Resume::AfterReply => TURN1_PROMPT + TURN_NEW,
+        Resume::AfterPrompt => TURN1_PROMPT,
+    };
+    assert_eq!(saved, expected, "turn 2 resumes {resume:?}");
     assert_eq!(resumed, run_generator(&cold, &turn2).0, "turn 2");
 
     let branch = generation_request([&turn1.prompt[..], extra].concat());

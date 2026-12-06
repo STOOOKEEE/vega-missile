@@ -258,6 +258,30 @@ La boucle tourne sur le Q4 sans rien casser ; elle aide un peu sur le texte de m
 - MTP : sortie identique à la sortie sans MTP ;
 - `reset` : redonne les mêmes logits.
 
+### 8.1 Loop4-HC v3.0 (0xBakeer)
+
+Source : [0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B), adaptateur de 33 Mo sans LoRA. Même cœur que Titus (L12..27 répété T fois, une mémoire par passe), ponts différents :
+- **entrée de chaque passe (« Depth-AttnRes »)** : attention de profondeur (d=64) sur l'ancre et les sorties du cœur des passes précédentes, puis `a + tanh(g_open)·(s̃ − a) + tanh(g_mix)·δ`, avec `δ` une projection de rang 128 ;
+- **mixeurs après** les couches QSA 15/19/23/27 (Titus : avant) ;
+- **Prompt-Split** : le prompt tourne en T=1 (exactement le modèle de base), la génération boucle à partir d'une copie de la mémoire du cœur ;
+- **LoopCD-Hidden** : `m_T + ω(m_T − m_0)`, ω = 0,15 conseillé.
+
+Référence CPU (`--loop DIR` reconnaît le format) vérifiée contre leurs modules vLLM et leur code d'entraînement (≤ 3e-6). **NLL sur notre Q4** (`missile score` donne aussi le NLL de la réponse seule) :
+
+| | Code, texte | Code, réponse | Maths, texte | Maths, réponse |
+|---|---|---|---|---|
+| Base | 1,2500 | 0,9604 | 0,8778 | 0,6547 |
+| Titus T=3 | 1,2512 | – | 0,8684 | – |
+| Loop4-HC T=3 uniforme | 1,2358 | 0,9302 (−0,030) | 0,8954 | 0,6597 (+0,005) |
+| **Loop4-HC Prompt-Split T=3** | **1,2229** | 0,9308 (−0,030) | 0,8826 | 0,6598 (+0,005) |
+| Prompt-Split T=3 + LoopCD | 1,2221 | 0,9299 (−0,031) | 0,8805 | 0,6576 (+0,003) |
+
+- Le mode uniforme dégrade les tokens du prompt (+0,16 à +0,19 nat par token) ; le Prompt-Split l'évite et donne la même réponse : c'est le mode à garder. Son prefill coûte comme la base.
+- MTP k=3 (prompt Fibonacci, même réponse de 62 tokens) : base 2,82 tokens/passe, uniforme T=3 2,58, Prompt-Split T=3 2,70.
+- Octets par token généré : T=3 = 5,13 Gio (×1,68 de la base, ~−40 % de débit sans MTP), comme Titus ; les ponts lisent 34 Mo par passe.
+- **Leurs chiffres publiés** : moyenne 81,02 contre 80,29 sur 681 problèmes (écart-type de la différence ~2,6 points : bruit) ; LCB Hard 14/33 contre 12/33 (p ≥ 0,5) ; GPQA 43,9 → 51,0 sur 198 (p ≈ 0,16 non apparié, meilleur de 9 benchmarks) ; −5,9 % de tokens de réflexion (dans le bruit avec n = 30). Rien n'est établi au-delà du bruit ; notre −0,03 nat sur la réponse de code est un signal faible mais cohérent. À trancher par l'A/B sur les MI50.
+- **Pas encore sur GPU** : il faut un kernel d'attention de profondeur (`vm_depth_attn`), les mixeurs après les couches, un drapeau « en boucle » par séquence pour le Prompt-Split dans le batching ; `missile run/serve --gpus --loop` ne prend que Titus pour l'instant.
+
 ## 9. Qwen4-35B-A3B-OBLITERATED (refus retirés)
 
 Source : [OBLITERATUS/Qwen4-35B-A3B-OBLITERATED](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED) (Apache-2.0). Méthode sans fine-tuning : la direction « refus » est retirée des projections de sortie, puis 37 tokens de formules de refus sont atténués dans la tête.

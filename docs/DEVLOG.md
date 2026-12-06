@@ -183,3 +183,16 @@ Les entrées précédentes de ce journal gardent l'ancien nom (`opti`).
 **Cheminement.** Un drapeau dans la requête plutôt qu'un second rappel : la boucle du moteur tourne sur un autre thread et doit pouvoir le lire sans appeler le client. Une requête annulée pendant son prompt n'est pas mise en cache (état à moitié lu).
 
 **Bugs & fix.** Trouvé pendant l'essai réel de `missile serve` sur le moteur émulé : après avoir coupé 4 clients, le serveur refusait les suivants (« au plus 4 requêtes par clé ») tant que leurs prompts n'étaient pas lus. Test HTTP de non-régression : il échoue sans la correction (aucune annulation en 5 s) et passe avec.
+
+## 2026-12-06 — Loop4-HC v3.0 (référence CPU)
+
+**Quoi.** Second adaptateur de boucle pour Qwen4-35B-A3B (0xBakeer), reconnu par `--loop DIR` (trait `Recurrence` commun avec Titus) : entrée « Depth-AttnRes », mixeurs après les couches QSA, modes uniforme, Prompt-Split (prompt en T=1, `CausalModel::end_prompt` au début de `decode`) et LoopCD-Hidden. `missile score` donne aussi le NLL de la réponse seule. Détails et mesures : RESEARCH §8.1.
+
+**Pourquoi.** Il annonce mieux que Titus. Mesuré chez nous : −0,03 nat sur une réponse de code, rien sur les maths ; leurs gains publiés restent dans le bruit statistique.
+
+**Cheminement.**
+- Le forward est établi à partir de trois sources qui concordent (vLLM, MLX, entraînement) ; parité ≤ 3e-6 sur les vrais ponts et sur le forward complet du petit modèle.
+- Prompt-Split recommandé : le mode uniforme dégrade les tokens du prompt, le Prompt-Split donne la même réponse et un prefill au prix de la base.
+- Fusion avec le cache de préfixe : en Prompt-Split, une requête lit tout son prompt (réponses précédentes comprises) en T=1, alors que la réponse a été générée en boucle. L'instantané de fin de génération n'est donc pas gardé (`CausalModel::reads_as_prompt`) ; on reprend à la fin du prompt précédent.
+
+**Bugs & fix.** Sans la règle ci-dessus, le tour 2 repris du cache donnait d'autres tokens qu'à froid (test `prefix_cache_resumes_a_prompt_split_loop_exactly`, échec vérifié puis correction). `Recurrence` devient `Send + Sync` pour que `serve --cpu` garde l'adaptateur pour toute la durée du processus.

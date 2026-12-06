@@ -5,7 +5,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{check_prefix_resume, fixture_dir, read_npy, read_prompt, Comparison};
+use common::{check_prefix_resume, fixture_dir, read_npy, read_prompt, Comparison, Resume};
 use missile_gguf::GgufModel;
 use missile_model::qwen35::{MtpState, Qwen35Model, Qwen35Mtp};
 
@@ -118,5 +118,5 @@ fn prefix_cache_resumes_exactly() {
     let Some(path) = fixture(F32_FILE) else { return };
     let gguf = GgufModel::open_single(&path).expect("open gguf");
     let ids = read_prompt(&fixture_dir(FIXTURE).join("prompt.json"));
-    check_prefix_resume(|| Qwen35Model::load(&gguf).expect("load model"), &ids);
+    check_prefix_resume(|| Qwen35Model::load(&gguf).expect("load model"), &ids, Resume::AfterReply);
 }

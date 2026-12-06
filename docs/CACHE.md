@@ -34,6 +34,7 @@ Mesure sur le vrai Qwen4-35B-A3B (Q4_K_M, référence CPU, `missile serve --cpu`
 
 - **Fin de chaque prompt** : toujours réutilisable par le tour suivant de la même conversation, par un « régénérer » ou une branche.
 - **Fin de chaque génération** (tokens lus = prompt + réponse sans le token d'arrêt, qui n'est jamais lu) : réutilisable quand la réponse se re-rend à l'identique ; sinon le tour suivant repart de la fin du prompt précédent et ne refait que la réponse et le nouveau message.
+- **Exception : boucle en Prompt-Split** (Loop4-HC) : le prompt est lu une fois par token, la réponse avec les passes en plus. Le tour suivant relit la réponse précédente comme du prompt (une fois), donc l'état de fin de génération ne vaut pas celui d'une lecture à froid : il n'est pas gardé (`CausalModel::reads_as_prompt`), on reprend à la fin du prompt précédent. Vérifié : sans cette règle, le tour 2 donne d'autres tokens qu'à froid.
 
 ## Recherche, éviction, isolation
 

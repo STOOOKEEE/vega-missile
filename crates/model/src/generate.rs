@@ -26,6 +26,15 @@ pub trait CausalModel {
     type State;
     fn new_state(&self) -> Self::State;
     fn forward(&self, state: &mut Self::State, token: u32) -> Result<Step>;
+    /// Called once the prompt has been fed, before the first generated token (models that
+    /// treat prompt and generated tokens differently switch here).
+    fn end_prompt(&self, _state: &mut Self::State) {}
+    /// Whether further tokens would still be read into `state` as a prompt read from scratch
+    /// reads them. False after `end_prompt` switched to generation mode (a prompt-split loop):
+    /// such a state cannot seed a later request, whose whole prompt is read in prompt mode.
+    fn reads_as_prompt(&self, _state: &Self::State) -> bool {
+        true
+    }
 }
 
 /// Memory a value holds, in bytes (the prefix cache's budget unit).
@@ -278,9 +287,10 @@ pub fn prefill<M: CausalModel>(model: &M, mut drafter: Option<&mut (dyn Drafter<
     Ok(())
 }
 
-/// Generates after everything `ctx` has read, which it keeps reading: at the end it holds every
-/// token fed to the model (all the output but a final stop token or a cancelled one). A drafter
-/// that did not observe the earlier tokens only drafts worse; the output stays exact.
+/// Generates after everything `ctx` has read (the end of a prompt: the model switches to
+/// generation mode first), which it keeps reading: at the end it holds every token fed to the
+/// model (all the output but a final stop token or a cancelled one). A drafter that did not
+/// observe the earlier tokens only drafts worse; the output stays exact.
 pub fn decode<M: CausalModel>(
     model: &M,
     mut drafter: Option<&mut (dyn Drafter<M> + '_)>,
@@ -288,6 +298,7 @@ pub fn decode<M: CausalModel>(
     opts: &GenerateOptions,
     mut on_token: impl FnMut(u32) -> bool,
 ) -> Result<GenerationStats> {
+    model.end_prompt(&mut ctx.state);
     let Some(last) = &ctx.last else { bail!("empty prompt") };
     let mut rng = Rng::new(opts.seed);
     let mut next = sample(&last.logits, &opts.sampling, &mut rng);

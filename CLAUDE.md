@@ -41,12 +41,13 @@ $PY scripts/make_tiny_qwen4.py [tp]        # petit Qwen4 aléatoire + logits HF 
 $PY scripts/make_tiny_qwen4_mtp.py         # tête MTP aléatoire
 $PY scripts/make_tiny_qwen35.py            # petit Qwen3.8-27B (qwen35)
 $PY scripts/make_loop_fixture.py REFS/loopedqwen CKPT MLX_DIR   # sorties de référence des ponts Looped-Qwen4
+$PY scripts/make_loop4hc_fixture.py REFS/loop4hc MODELS/loop4hc/loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors   # références Loop4-HC v3.0
 $PY scripts/shrink_vocab.py IN OUT         # vocabulaire réduit à 4096 → fichiers *-v4k.gguf des tests émulés
 
 # CPU (référence) et GPU :
 missile inspect MODEL.gguf                                      # types, octets lus par token
 missile generate MODEL.gguf -p "..." [--mtp MTP.gguf --draft 2 --lookup --draft-vocab 32768]  # référence CPU
-missile generate QWEN4.gguf -p "..." --loop ADAPTER_DIR             # Looped-Qwen4 (cœur L12..27 × T), référence CPU (aussi `missile run/bench --loop`)
+missile generate QWEN4.gguf -p "..." --loop ADAPTER_DIR             # boucle L12..27 × T (Titus ou Loop4-HC, format reconnu), référence CPU ; `missile run/bench --loop` : Titus seulement
 missile score MODEL.gguf --file TEXTE [--loop DIR] [--patch P.gguf]   # NLL moyen d'un texte (tests/score/*.txt)
 missile needle MODEL.gguf --gpus 0,1 --context 1048576 --lengths 32768,262144,1000000   # rappel long contexte (3 aiguilles + calcul) et vitesse
 missile needle MODEL.gguf --lengths 600 --save-prompts DIR --prompts-only   # écrit les prompts (pour `generate --raw` ou un autre moteur)
@@ -78,8 +79,8 @@ Mise en route sur la machine MI50 : [`docs/MI50-SETUP.md`](docs/MI50-SETUP.md).
 - **Moteur GPU** (`hybrid`) : Qwen4-35B-A3B et Qwen3.8-27B, 1 ou 2 cartes (TP), prefill par pas de 64, vérification spéculative (MTP, lookup) avec retour arrière GDN, brouillon à vocabulaire réduit, graphes HIP, échantillonnage ; **batching continu** (`hybrid/batch`, jusqu'à 16 séquences par pas, `--parallel`, RESEARCH §11) ; tout testé en émulation (référence CPU + moteur contre lui-même).
 - **Serveur** : `missile serve`, API OpenAI (streaming, outils, réflexion, clés par personne) sur le moteur GPU par lots ou la référence CPU ; voir `docs/API.md`.
 - **Cache de préfixe** (`docs/CACHE.md`) : instantanés en fin de prompt et de réponse, séparés par clé, reprise exacte ; fait dans la référence CPU (`serve --cpu`, `--prefix-cache-mib`), **pas encore sur GPU** (plan dans CACHE.md : garder les slots du batching).
-- **Looped-Qwen4** : référence CPU et moteur GPU (`--loop`), ponts validés contre le plugin vLLM, MTP compatible (mesuré) ; voir `docs/RESEARCH.md` §8.
+- **Looped-Qwen4** : référence CPU et moteur GPU (`--loop`), ponts validés contre le plugin vLLM, MTP compatible (mesuré) ; voir `docs/RESEARCH.md` §8. **Loop4-HC v3.0** (§8.1) : référence CPU seulement (modes uniforme, Prompt-Split, LoopCD), −0,03 nat sur une réponse de code ; GPU à faire.
 - **Variantes et long contexte** : `--patch` applique les tenseurs modifiés d'une version « abliterated » (§9, contrôle Q8_0 à mesurer) ; contexte jusqu'à 1M en Q4_K_M (§10), test de rappel `missile needle`.
-- **Dépôt** : https://github.com/STOOOKEEE/vega-missile (branche `feat/rust-engine`). Binaire `missile`, crates `missile-*`, kernels préfixés `vm_` / `VM_`. Branches à fusionner (référence CPU faite, GPU à faire) : `feat/dflash2` (drafter DFlash2), `feat/loop4-hc` (adaptateur Loop4-HC v3.0, en cours).
+- **Dépôt** : https://github.com/STOOOKEEE/vega-missile (branche `feat/rust-engine`). Binaire `missile`, crates `missile-*`, kernels préfixés `vm_` / `VM_`. Branche à fusionner (référence CPU faite, GPU à faire) : `feat/dflash2` (drafter DFlash2).
 - **Pas encore fait** : MoE groupé par expert et pipeline par couches pour le prefill, Qwen3.8-Flash-Next (il faut des kernels IQ2/IQ3 ou des experts sur CPU pour tenir en 64 Go).
 - Les MI50 ne sont pas montées (le serveur `pve` ne les voit pas) : **rien n'a tourné sur un vrai GPU**, aucun chiffre de vitesse n'est mesuré.

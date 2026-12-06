@@ -11,8 +11,7 @@ use missile_engine::hybrid::batch::server::batch_generator;
 use missile_gguf::GgufModel;
 use missile_model::generate::{CausalModel, Generator};
 use missile_model::qwen35::Qwen35Model;
-use missile_model::qwen4::loop_adapter::LoopAdapter;
-use missile_model::qwen4::looped::LoopedQwen4;
+use missile_model::qwen4::looped::{load_adapter, LoopedQwen4, Recurrence};
 use missile_model::qwen4::Qwen4Model;
 use missile_model::serial::SerialGenerator;
 use missile_tokenizer::Tokenizer;
@@ -83,7 +82,7 @@ fn run_gpu(args: &GpuArgs, serve: impl FnOnce(Backend, Stopped) -> Result<()> + 
 // server keeps them for the whole process, so they live in process-wide cells.
 static GGUF: OnceLock<GgufModel> = OnceLock::new();
 static LOOP_BASE: OnceLock<Qwen4Model<'static>> = OnceLock::new();
-static LOOP_ADAPTER: OnceLock<LoopAdapter> = OnceLock::new();
+static LOOP_ADAPTER: OnceLock<Box<dyn Recurrence>> = OnceLock::new();
 
 /// Stores `value` for the rest of the process.
 fn keep<T>(cell: &'static OnceLock<T>, value: T) -> Result<&'static T> {
@@ -101,10 +100,10 @@ fn cpu(args: &GpuArgs, prefix_cache_mib: usize) -> Result<Backend> {
             let model = Qwen4Model::load(gguf)?;
             match &args.loop_adapter {
                 Some(dir) => {
-                    let adapter = keep(&LOOP_ADAPTER, LoopAdapter::load(dir, model.cfg.rms_eps)?)?;
+                    let adapter = keep(&LOOP_ADAPTER, load_adapter(dir, model.cfg.rms_eps)?)?;
                     let model = keep(&LOOP_BASE, model)?;
-                    eprintln!("looped: layers {}..{} run {} times", adapter.cfg.core_start, adapter.cfg.core_end, adapter.cfg.num_passes);
-                    Arc::new(serial(LoopedQwen4::new(model, adapter)?, prefix_cache_mib))
+                    eprintln!("looped: {}", adapter.describe());
+                    Arc::new(serial(LoopedQwen4::new(model, adapter.as_ref())?, prefix_cache_mib))
                 }
                 None => Arc::new(serial(model, prefix_cache_mib)),
             }

@@ -10,8 +10,7 @@ use missile_model::generate::{generate, CausalModel, DraftHead, Drafter, Generat
 use missile_model::lookup::PromptLookup;
 use missile_model::qwen35::mtp::Qwen35Mtp;
 use missile_model::qwen35::Qwen35Model;
-use missile_model::qwen4::loop_adapter::LoopAdapter;
-use missile_model::qwen4::looped::LoopedQwen4;
+use missile_model::qwen4::looped::{load_adapter, LoopedQwen4};
 use missile_model::qwen4::mtp::Qwen4Mtp;
 use missile_model::qwen4::Qwen4Model;
 use missile_model::sampling::SamplingParams;
@@ -46,7 +45,8 @@ pub struct GenerateArgs {
     /// MTP drafts only among the first N token ids (cheaper draft head on a GPU).
     #[arg(long)]
     draft_vocab: Option<usize>,
-    /// Recurrent-depth adapter directory (Looped-Qwen4, `loop_adapter_mlx.{json,safetensors}`).
+    /// Recurrent-depth adapter directory: Looped-Qwen4 (`loop_adapter_mlx.{json,safetensors}`) or
+    /// Loop4-HC v3.0 (`loop4hc_*.{json,safetensors}`, mode in `loop4hc_runtime.json`).
     #[arg(long = "loop")]
     loop_adapter: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = chat::Effort::Off)]
@@ -69,12 +69,12 @@ pub fn run(args: &GenerateArgs) -> Result<()> {
         missile_model::qwen4::config::ARCH => {
             let model = Qwen4Model::load(&gguf)?;
             let head = mtp_file.as_ref().map(|f| Qwen4Mtp::load(f, &model)).transpose()?;
-            let adapter = args.loop_adapter.as_ref().map(|dir| LoopAdapter::load(dir, model.cfg.rms_eps)).transpose()?;
+            let adapter = args.loop_adapter.as_ref().map(|dir| load_adapter(dir, model.cfg.rms_eps)).transpose()?;
             eprintln!("loaded in {:.1} s", load_start.elapsed().as_secs_f32());
             match &adapter {
                 Some(adapter) => {
-                    eprintln!("looped: layers {}..{} run {} times", adapter.cfg.core_start, adapter.cfg.core_end, adapter.cfg.num_passes);
-                    run_model(&LoopedQwen4::new(&model, adapter)?, head.as_ref(), &tokenizer, args)
+                    eprintln!("looped: {}", adapter.describe());
+                    run_model(&LoopedQwen4::new(&model, adapter.as_ref())?, head.as_ref(), &tokenizer, args)
                 }
                 None => run_model(&model, head.as_ref(), &tokenizer, args),
             }
