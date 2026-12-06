@@ -7,6 +7,7 @@
 
 use super::config::Qwen4Config;
 use super::weights::{AttentionWeights, IndexerWeights};
+use crate::generate::{f32_bytes, StateBytes};
 use crate::ops::{dot, group_rms_norm, rms_norm, sigmoid, softmax, top_k};
 use crate::rope::Rope;
 
@@ -21,6 +22,12 @@ pub struct QsaState {
     raw: Vec<f32>,
     /// Rotary position of the first cached token (1 for the MTP head, which starts one ahead).
     first_pos: usize,
+}
+
+impl StateBytes for QsaState {
+    fn bytes(&self) -> usize {
+        f32_bytes(&self.k) + f32_bytes(&self.v) + f32_bytes(&self.blocks) + f32_bytes(&self.raw)
+    }
 }
 
 impl QsaState {

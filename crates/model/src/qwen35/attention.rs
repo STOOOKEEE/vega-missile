@@ -3,6 +3,7 @@
 
 use super::config::Qwen35Config;
 use super::weights::AttentionWeights;
+use crate::generate::{f32_bytes, StateBytes};
 use crate::ops::{dot, group_rms_norm, sigmoid, softmax};
 use crate::rope::Rope;
 
@@ -11,6 +12,12 @@ use crate::rope::Rope;
 pub struct KvCache {
     k: Vec<f32>,
     v: Vec<f32>,
+}
+
+impl StateBytes for KvCache {
+    fn bytes(&self) -> usize {
+        f32_bytes(&self.k) + f32_bytes(&self.v)
+    }
 }
 
 impl KvCache {

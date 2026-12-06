@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{fixture_dir, read_npy, read_prompt, Comparison};
+use common::{check_prefix_resume, fixture_dir, read_npy, read_prompt, Comparison};
 use missile_gguf::GgufModel;
 use missile_model::generate::{generate, greedy, Drafter, GenerateOptions, MtpDrafter};
 use missile_model::qwen4::mtp::Qwen4Mtp;
@@ -135,4 +135,16 @@ fn mtp_drafting_is_exact() {
     .expect("mtp generation");
     assert_eq!(drafted, plain);
     assert_eq!(stats.drafted, 2 * stats.rounds);
+}
+
+#[test]
+fn prefix_cache_resumes_exactly() {
+    let path = fixture_dir(FIXTURE).join("tiny-qwen4-f32.gguf");
+    if !path.exists() {
+        println!("skipping: {} missing, run scripts/make_tiny_qwen4.py", path.display());
+        return;
+    }
+    let gguf = GgufModel::open_single(&path).expect("open gguf");
+    let ids = read_prompt(&fixture_dir(FIXTURE).join("prompt.json"));
+    check_prefix_resume(|| Qwen4Model::load(&gguf).expect("load model"), &ids);
 }

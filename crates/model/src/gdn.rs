@@ -5,6 +5,7 @@
 use anyhow::Result;
 use missile_gguf::GgufModel;
 
+use crate::generate::{f32_bytes, StateBytes};
 use crate::ops::{l2_normalize, rms_norm, sigmoid, silu, softplus};
 use crate::tensor::{load_vector, Matrix, Projection};
 
@@ -78,6 +79,12 @@ pub struct GdnState {
     conv: Vec<f32>,
     /// `v_heads × k_dim × v_dim`.
     recurrent: Vec<f32>,
+}
+
+impl StateBytes for GdnState {
+    fn bytes(&self) -> usize {
+        f32_bytes(&self.conv) + f32_bytes(&self.recurrent)
+    }
 }
 
 impl GdnState {

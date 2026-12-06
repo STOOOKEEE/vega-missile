@@ -6,11 +6,12 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, ensure, Result};
 use missile_gguf::GgufModel;
-use missile_model::generate::{Generator, SerialGenerator};
+use missile_model::generate::{CausalModel, Generator};
 use missile_model::qwen35::Qwen35Model;
 use missile_model::qwen4::loop_adapter::LoopAdapter;
 use missile_model::qwen4::looped::LoopedQwen4;
 use missile_model::qwen4::Qwen4Model;
+use missile_model::serial::SerialGenerator;
 use missile_tokenizer::Tokenizer;
 
 pub struct Backend {
@@ -33,7 +34,14 @@ pub struct BackendArgs {
     /// Recurrent-depth adapter directory (Looped-Qwen4), CPU only.
     #[arg(long = "loop")]
     loop_adapter: Option<PathBuf>,
+    /// Memory for prefix-cache snapshots, in MiB (0 disables the cache).
+    #[arg(long, default_value_t = DEFAULT_PREFIX_CACHE_MIB)]
+    prefix_cache_mib: usize,
 }
+
+/// About a dozen Qwen4-35B-A3B snapshots of a few thousand tokens (63 MiB of GDN state each).
+const DEFAULT_PREFIX_CACHE_MIB: usize = 1024;
+const MIB: usize = 1 << 20;
 
 pub fn build(args: &BackendArgs) -> Result<Backend> {
     if !args.gpus.is_empty() {
@@ -73,17 +81,25 @@ fn cpu(args: &BackendArgs) -> Result<Backend> {
                     let adapter = keep(&LOOP_ADAPTER, LoopAdapter::load(dir, model.cfg.rms_eps)?)?;
                     let model = keep(&LOOP_BASE, model)?;
                     eprintln!("looped: layers {}..{} run {} times", adapter.cfg.core_start, adapter.cfg.core_end, adapter.cfg.num_passes);
-                    Arc::new(SerialGenerator::new(LoopedQwen4::new(model, adapter)?))
+                    Arc::new(serial(LoopedQwen4::new(model, adapter)?, args))
                 }
-                None => Arc::new(SerialGenerator::new(model)),
+                None => Arc::new(serial(model, args)),
             }
         }
         missile_model::qwen35::config::ARCH => {
             ensure!(args.loop_adapter.is_none(), "--loop needs a Qwen4 model");
-            Arc::new(SerialGenerator::new(Qwen35Model::load(gguf)?))
+            Arc::new(serial(Qwen35Model::load(gguf)?, args))
         }
         other => bail!("architecture {other} is not supported"),
     };
     eprintln!("CPU model loaded in {:.1} s", start.elapsed().as_secs_f32());
     Ok(Backend { generator, tokenizer })
+}
+
+/// The CPU model behind a mutex, with the prefix cache unless it is disabled.
+fn serial<M: CausalModel>(model: M, args: &BackendArgs) -> SerialGenerator<M> {
+    match args.prefix_cache_mib {
+        0 => SerialGenerator::new(model),
+        mib => SerialGenerator::with_prefix_cache(model, mib * MIB),
+    }
 }

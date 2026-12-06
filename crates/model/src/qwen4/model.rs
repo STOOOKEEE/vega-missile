@@ -12,6 +12,7 @@ use super::qsa::{self, QsaState};
 use super::weights::{LayerWeights, MixerWeights, Qwen4Weights};
 use super::moe;
 use crate::gdn::{self, GdnState};
+use crate::generate::StateBytes;
 use crate::rope::Rope;
 
 /// Per-layer recurrent or attention memory.
@@ -28,6 +29,21 @@ pub struct Qwen4State {
     pub ple: Option<PleState>,
     /// Tokens processed so far (= next position).
     pub pos: usize,
+}
+
+impl StateBytes for LayerState {
+    fn bytes(&self) -> usize {
+        match self {
+            LayerState::Linear(s) => s.bytes(),
+            LayerState::Sparse(s) => s.bytes(),
+        }
+    }
+}
+
+impl StateBytes for Qwen4State {
+    fn bytes(&self) -> usize {
+        self.layers.iter().map(StateBytes::bytes).sum::<usize>() + self.ple.as_ref().map_or(0, StateBytes::bytes)
+    }
 }
 
 /// Output of one step: the logits and the residual streams before the output head
