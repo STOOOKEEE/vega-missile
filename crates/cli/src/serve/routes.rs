@@ -56,7 +56,7 @@ async fn models(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Re
 async fn chat_completions(State(state): State<Arc<ServerState>>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let key_name = state.auth.authenticate(&headers)?;
     let limits = Limits { tokenizer: &state.tokenizer, end_tokens: &state.end_tokens, max_tokens: state.max_tokens };
-    let Prepared { generation, format, stream, include_usage } = prepare(&body, &limits)?;
+    let Prepared { generation, format, stream, include_usage } = prepare(&body, &limits, &key_name)?;
     let caller = state.auth.admit(key_name)?;
     let decoder = ReplyDecoder::new(state.tokenizer.clone(), format);
     let updates = job::spawn(Job { generator: state.generator.clone(), request: generation, decoder, caller });

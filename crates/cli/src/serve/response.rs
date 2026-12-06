@@ -10,6 +10,7 @@ fn usage_json(usage: Usage) -> Value {
     json!({
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
+        "prompt_tokens_details": {"cached_tokens": usage.cached_tokens},
         "total_tokens": usage.prompt_tokens + usage.completion_tokens,
     })
 }

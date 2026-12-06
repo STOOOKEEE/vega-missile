@@ -7,7 +7,7 @@ use anyhow::{ensure, Result};
 use super::loop_adapter::LoopAdapter;
 use super::model::{LayerState, Qwen4Model, Qwen4State};
 use super::mtp::{MtpState, Qwen4Mtp};
-use crate::generate::{CausalModel, DraftHead, Step};
+use crate::generate::{CausalModel, DraftHead, StateBytes, Step};
 
 pub struct LoopedQwen4<'m, 'a> {
     pub base: &'m Qwen4Model<'a>,
@@ -15,9 +15,16 @@ pub struct LoopedQwen4<'m, 'a> {
 }
 
 /// The base model's state plus the core layers' memory of each extra pass.
+#[derive(Clone)]
 pub struct LoopedState {
     pub trunk: Qwen4State,
     pub passes: Vec<Vec<LayerState>>,
+}
+
+impl StateBytes for LoopedState {
+    fn bytes(&self) -> usize {
+        self.trunk.bytes() + self.passes.iter().flatten().map(StateBytes::bytes).sum::<usize>()
+    }
 }
 
 impl<'m, 'a> LoopedQwen4<'m, 'a> {

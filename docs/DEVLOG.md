@@ -159,3 +159,17 @@ Les entrées précédentes de ce journal gardent l'ancien nom (`opti`).
 **Bugs & fix.**
 - Le premier test comparait une séquence en lot à une séquence seule en pas de 1 token : il mesurait l'arrondi dû à la taille du pas, pas une fuite. Comparaison refaite à tailles de pas identiques (logits à 1e-6 près, mêmes tokens).
 - Un pas mixte peut faire basculer un arrondi int8 (~2e-3 sur une séquence). C'est du bruit : une séquence qui lirait la mémoire d'une autre donnerait ~100 % d'écart.
+
+## 2026-12-06 — Cache de préfixe des conversations (référence CPU)
+
+**Quoi.** Un agent comme Hermes renvoie toute la conversation à chaque tour. Le cache garde l'état du modèle à la fin de chaque prompt et de chaque réponse, et reprend au plus long préfixe déjà vu : seul le nouveau message est lu. Index par (portée, tokens) avec éviction des plus anciens selon un budget en octets (`crates/model/src/prefix_cache.rs`), générateur CPU avec cache (`crates/model/src/serial.rs`), `--prefix-cache-mib` et `usage.prompt_tokens_details.cached_tokens` dans le serveur. `Generator::generate` renvoie `GenerationOutcome { reason, cached_tokens }` ; `GenerationRequest.cache_scope` = nom de la clé d'API. Conception et plan GPU : `docs/CACHE.md`.
+
+**Pourquoi.** Sans cache, un prompt système de 15-20K tokens est relu à chaque tour. Mesuré sur le vrai Qwen4 (CPU, 2 tours) : 334 tokens sur 348 repris, réponse identique à celle sans cache.
+
+**Cheminement.**
+- Le KV des couches d'attention se coupe à n'importe quelle position, mais l'état GDN ne se rembobine pas : il faut des instantanés pris aux bons moments (fin de prompt, fin de réponse), pas une troncature.
+- Le template Qwen4 garde le prompt du tour N comme début du tour N+1. La réponse générée n'est reprise que si l'historique la réécrit à l'identique (espaces autour de la réflexion, arguments d'outils réécrits) ; sinon on repart de la fin du prompt précédent. Changer `reasoning_effort` vide tout le cache (il est dans le prompt système).
+- Portée = clé d'API : un utilisateur ne peut pas deviner le prompt d'un autre au temps de réponse ; deux clés ne partagent donc pas leur prompt système.
+- Sur GPU (à faire) : garder le slot du batching à la fin d'une requête au lieu de le vider, puis copier les états en RAM.
+
+**Bugs & fix.** Lors de la fusion avec le batching, le générateur GPU renvoie `cached_tokens: 0` et `--prefix-cache-mib` n'est accepté qu'avec `--cpu`, pour ne pas laisser croire que le cache marche sur GPU.

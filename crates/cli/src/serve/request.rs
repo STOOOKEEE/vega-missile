@@ -65,7 +65,8 @@ pub struct Prepared {
     pub include_usage: bool,
 }
 
-pub fn prepare(body: &[u8], limits: &Limits) -> Result<Prepared, ApiError> {
+/// `cache_scope`: the caller's name; cached prefixes are shared only within it.
+pub fn prepare(body: &[u8], limits: &Limits, cache_scope: &str) -> Result<Prepared, ApiError> {
     let request: ChatRequest = serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
     if request.n.is_some_and(|n| n != 1) {
         return Err(ApiError::bad_request("only n = 1 is supported"));
@@ -87,6 +88,7 @@ pub fn prepare(body: &[u8], limits: &Limits) -> Result<Prepared, ApiError> {
         sampling: sampling(&request, effort)?,
         seed: request.seed.unwrap_or_else(fresh_u64),
         stop: limits.end_tokens.to_vec(),
+        cache_scope: cache_scope.to_string(),
     };
     let format = ReplyFormat {
         reasoning: effort != Effort::Off,

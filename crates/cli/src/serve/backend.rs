@@ -9,11 +9,12 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use missile_engine::hybrid::batch::server::batch_generator;
 use missile_gguf::GgufModel;
-use missile_model::generate::{Generator, SerialGenerator};
+use missile_model::generate::{CausalModel, Generator};
 use missile_model::qwen35::Qwen35Model;
 use missile_model::qwen4::loop_adapter::LoopAdapter;
 use missile_model::qwen4::looped::LoopedQwen4;
 use missile_model::qwen4::Qwen4Model;
+use missile_model::serial::SerialGenerator;
 use missile_tokenizer::Tokenizer;
 use tokio::sync::Notify;
 
@@ -35,12 +36,19 @@ pub struct BackendArgs {
     /// Serves on the f32 CPU reference instead (one request at a time, about 1 token/s on a 35B).
     #[arg(long, conflicts_with_all = ["gpus", "mtp", "draft", "lookup", "draft_vocab", "context", "parallel", "emulate"])]
     cpu: bool,
+    /// Memory for prefix-cache snapshots, in MiB (0 disables the cache); CPU reference only for now.
+    #[arg(long, requires = "cpu", default_value_t = DEFAULT_PREFIX_CACHE_MIB)]
+    prefix_cache_mib: usize,
 }
+
+/// About a dozen Qwen4-35B-A3B snapshots of a few thousand tokens (63 MiB of GDN state each).
+const DEFAULT_PREFIX_CACHE_MIB: usize = 1024;
+const MIB: usize = 1 << 20;
 
 /// Builds the backend and runs `serve` with it until `serve` returns.
 pub fn run(args: &BackendArgs, serve: impl FnOnce(Backend, Stopped) -> Result<()> + Send) -> Result<()> {
     if args.cpu {
-        serve(cpu(&args.gpu)?, Box::pin(std::future::pending()))
+        serve(cpu(&args.gpu, args.prefix_cache_mib)?, Box::pin(std::future::pending()))
     } else {
         run_gpu(&args.gpu, serve)
     }
@@ -84,7 +92,7 @@ fn keep<T>(cell: &'static OnceLock<T>, value: T) -> Result<&'static T> {
 }
 
 /// The CPU reference behind a mutex.
-fn cpu(args: &GpuArgs) -> Result<Backend> {
+fn cpu(args: &GpuArgs, prefix_cache_mib: usize) -> Result<Backend> {
     let start = Instant::now();
     let gguf = keep(&GGUF, crate::open_model(&args.model, &args.patches)?)?;
     let tokenizer = Arc::new(Tokenizer::from_gguf(gguf)?);
@@ -96,17 +104,25 @@ fn cpu(args: &GpuArgs) -> Result<Backend> {
                     let adapter = keep(&LOOP_ADAPTER, LoopAdapter::load(dir, model.cfg.rms_eps)?)?;
                     let model = keep(&LOOP_BASE, model)?;
                     eprintln!("looped: layers {}..{} run {} times", adapter.cfg.core_start, adapter.cfg.core_end, adapter.cfg.num_passes);
-                    Arc::new(SerialGenerator::new(LoopedQwen4::new(model, adapter)?))
+                    Arc::new(serial(LoopedQwen4::new(model, adapter)?, prefix_cache_mib))
                 }
-                None => Arc::new(SerialGenerator::new(model)),
+                None => Arc::new(serial(model, prefix_cache_mib)),
             }
         }
         missile_model::qwen35::config::ARCH => {
             ensure!(args.loop_adapter.is_none(), "--loop needs a Qwen4 model");
-            Arc::new(SerialGenerator::new(Qwen35Model::load(gguf)?))
+            Arc::new(serial(Qwen35Model::load(gguf)?, prefix_cache_mib))
         }
         other => bail!("architecture {other} is not supported"),
     };
     eprintln!("CPU model loaded in {:.1} s", start.elapsed().as_secs_f32());
     Ok(Backend { generator, tokenizer })
+}
+
+/// The CPU model behind a mutex, with the prefix cache unless it is disabled.
+fn serial<M: CausalModel>(model: M, prefix_cache_mib: usize) -> SerialGenerator<M> {
+    match prefix_cache_mib {
+        0 => SerialGenerator::new(model),
+        mib => SerialGenerator::with_prefix_cache(model, mib * MIB),
+    }
 }

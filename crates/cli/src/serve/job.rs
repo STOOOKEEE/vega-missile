@@ -40,6 +40,8 @@ impl fmt::Display for Finish {
 #[derive(Debug, Clone, Copy)]
 pub struct Usage {
     pub prompt_tokens: usize,
+    /// Leading prompt tokens restored from the prefix cache (not prefilled).
+    pub cached_tokens: usize,
     pub completion_tokens: usize,
 }
 
@@ -78,30 +80,31 @@ fn run(mut job: Job, tx: &UnboundedSender<Update>) {
         }
         !stopped && !tx.is_closed()
     });
-    let usage = Usage { prompt_tokens: job.request.prompt.len(), completion_tokens: generated };
+    let prompt = job.request.prompt.len();
     let secs = start.elapsed().as_secs_f32();
     let name = &job.caller.name;
-    let reason = match result {
-        Ok(reason) => reason,
+    let outcome = match result {
+        Ok(outcome) => outcome,
         Err(error) => {
-            eprintln!("request key={name} prompt={} completion={generated} duration={secs:.1}s error: {error:#}", usage.prompt_tokens);
+            eprintln!("request key={name} prompt={prompt} completion={generated} duration={secs:.1}s error: {error:#}");
             send(tx, Update::Failed);
             return;
         }
     };
+    let usage = Usage { prompt_tokens: prompt, cached_tokens: outcome.cached_tokens, completion_tokens: generated };
     let events = job.decoder.finish();
     called_tools |= events.iter().any(|e| matches!(e, Event::ToolCall(_)));
     if !events.is_empty() {
         send(tx, Update::Events(events));
     }
-    let finish = match reason {
+    let finish = match outcome.reason {
         _ if stopped => Finish::Stop,
         FinishReason::Stop if called_tools => Finish::ToolCalls,
         FinishReason::Stop => Finish::Stop,
         FinishReason::Length => Finish::Length,
         FinishReason::Cancelled => Finish::Cancelled,
     };
-    eprintln!("request key={name} prompt={} completion={generated} duration={secs:.1}s finish={finish}", usage.prompt_tokens);
+    eprintln!("request key={name} prompt={prompt} cached={} completion={generated} duration={secs:.1}s finish={finish}", usage.cached_tokens);
     if finish != Finish::Cancelled {
         send(tx, Update::Done { finish, usage });
     }

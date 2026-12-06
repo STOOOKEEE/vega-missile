@@ -5,13 +5,14 @@
 //! On the CPU the trunk checks drafts one by one and stops at the first miss, so it never has
 //! to roll back; drafters only ever learn trunk-verified tokens through `observe`.
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 
 use crate::lookup::PromptLookup;
 use crate::ops::argmax;
 use crate::sampling::{sample, Rng, SamplingParams};
 
 /// Logits of one step and the hidden row a draft head reads as its `h`.
+#[derive(Clone)]
 pub struct Step {
     pub logits: Vec<f32>,
     pub hidden: Vec<f32>,
@@ -22,6 +23,50 @@ pub trait CausalModel {
     type State;
     fn new_state(&self) -> Self::State;
     fn forward(&self, state: &mut Self::State, token: u32) -> Result<Step>;
+}
+
+/// Memory a value holds, in bytes (the prefix cache's budget unit).
+pub trait StateBytes {
+    fn bytes(&self) -> usize;
+}
+
+/// Bytes of an `f32` buffer.
+pub fn f32_bytes(values: &[f32]) -> usize {
+    std::mem::size_of_val(values)
+}
+
+/// A model state with the tokens it has read and the output of the last one: everything needed
+/// to continue a sequence, hence what a prefix cache snapshots.
+#[derive(Clone)]
+pub struct Context<S> {
+    pub state: S,
+    pub tokens: Vec<u32>,
+    /// Output of the last token read (`None` before the first).
+    pub last: Option<Step>,
+}
+
+impl<S> Context<S> {
+    pub fn new<M: CausalModel<State = S>>(model: &M) -> Self {
+        Self { state: model.new_state(), tokens: Vec::new(), last: None }
+    }
+
+    /// Reads `token`; a drafter observes it with the hidden row of the position before it.
+    pub fn read<M: CausalModel<State = S>>(&mut self, model: &M, drafter: Option<&mut (dyn Drafter<M> + '_)>, token: u32) -> Result<&Step> {
+        let out = model.forward(&mut self.state, token)?;
+        if let Some(d) = drafter {
+            let previous = self.last.as_ref().map_or(&[][..], |s| s.hidden.as_slice());
+            d.observe(model, token, previous, self.tokens.len())?;
+        }
+        self.tokens.push(token);
+        Ok(self.last.insert(out))
+    }
+}
+
+impl<S: StateBytes> StateBytes for Context<S> {
+    fn bytes(&self) -> usize {
+        let last = self.last.as_ref().map_or(0, |s| f32_bytes(&s.logits) + f32_bytes(&s.hidden));
+        self.state.bytes() + std::mem::size_of_val(self.tokens.as_slice()) + last
+    }
 }
 
 /// A multi-token-prediction head: from a token and the hidden row of the position before it,
@@ -61,6 +106,9 @@ pub struct GenerateOptions {
     pub stop: Vec<u32>,
 }
 
+/// Cache scope for callers without an identity of their own (CLI, `--no-auth` server).
+pub const LOCAL_CACHE_SCOPE: &str = "local";
+
 /// One generation request, as a server hands it to a [`Generator`].
 #[derive(Debug, Clone)]
 pub struct GenerationRequest {
@@ -70,6 +118,9 @@ pub struct GenerationRequest {
     pub seed: u64,
     /// Generation ends after any of these tokens (included in the output).
     pub stop: Vec<u32>,
+    /// Cached prefixes are reused only between requests of the same scope (the server uses the
+    /// API key name), so one caller's timing never reveals what another one sent.
+    pub cache_scope: String,
 }
 
 /// Why a generation ended.
@@ -83,13 +134,21 @@ pub enum FinishReason {
     Cancelled,
 }
 
+/// How a generation ended and how much of its prompt came from the prefix cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerationOutcome {
+    pub reason: FinishReason,
+    /// Leading prompt tokens restored from a snapshot instead of being prefilled.
+    pub cached_tokens: usize,
+}
+
 /// Generates for many callers at once: each call blocks its own thread and streams that
 /// request's tokens, while the implementation may run concurrent requests together (batched
 /// steps read the weights once for all of them).
 pub trait Generator: Send + Sync {
     /// Streams the new tokens of `request` to `on_token` (false cancels) until a stop token or
     /// `max_new` tokens; returns why it ended.
-    fn generate(&self, request: &GenerationRequest, on_token: &mut dyn FnMut(u32) -> bool) -> Result<FinishReason>;
+    fn generate(&self, request: &GenerationRequest, on_token: &mut dyn FnMut(u32) -> bool) -> Result<GenerationOutcome>;
 }
 
 /// Proposes tokens to verify. `observe` sees every trunk-verified token with the trunk hidden
@@ -183,36 +242,46 @@ pub fn generate<M: CausalModel>(
     mut drafter: Option<&mut dyn Drafter<M>>,
     prompt: &[u32],
     opts: &GenerateOptions,
-    mut on_token: impl FnMut(u32) -> bool,
+    on_token: impl FnMut(u32) -> bool,
 ) -> Result<GenerationStats> {
     ensure!(!prompt.is_empty(), "empty prompt");
+    let mut ctx = Context::new(model);
+    prefill(model, drafter.as_deref_mut(), &mut ctx, prompt)?;
+    decode(model, drafter, &mut ctx, opts, on_token)
+}
+
+/// Reads `tokens` into `ctx`.
+pub fn prefill<M: CausalModel>(model: &M, mut drafter: Option<&mut (dyn Drafter<M> + '_)>, ctx: &mut Context<M::State>, tokens: &[u32]) -> Result<()> {
+    for &t in tokens {
+        ctx.read(model, drafter.as_deref_mut(), t)?;
+    }
+    Ok(())
+}
+
+/// Generates after everything `ctx` has read, which it keeps reading: at the end it holds every
+/// token fed to the model (all the output but a final stop token or a cancelled one). A drafter
+/// that did not observe the earlier tokens only drafts worse; the output stays exact.
+pub fn decode<M: CausalModel>(
+    model: &M,
+    mut drafter: Option<&mut (dyn Drafter<M> + '_)>,
+    ctx: &mut Context<M::State>,
+    opts: &GenerateOptions,
+    mut on_token: impl FnMut(u32) -> bool,
+) -> Result<GenerationStats> {
+    let Some(last) = &ctx.last else { bail!("empty prompt") };
     let mut rng = Rng::new(opts.seed);
+    let mut next = sample(&last.logits, &opts.sampling, &mut rng);
     let mut stats = GenerationStats {
-        prompt_tokens: prompt.len(),
+        prompt_tokens: ctx.tokens.len(),
         reached: vec![0; opts.draft_len],
         kept: vec![0; opts.draft_len],
         ..Default::default()
     };
-    let mut trunk = model.new_state();
-    let mut pos = 0;
-
-    let mut hidden = Vec::new();
-    let mut logits = Vec::new();
-    for &t in prompt {
-        let out = model.forward(&mut trunk, t)?;
-        if let Some(d) = drafter.as_deref_mut() {
-            d.observe(model, t, &hidden, pos)?;
-        }
-        pos += 1;
-        hidden = out.hidden;
-        logits = out.logits;
-    }
-    let mut next = sample(&logits, &opts.sampling, &mut rng);
 
     while stats.generated < opts.max_new {
         stats.rounds += 1;
-        let drafts = match drafter.as_deref_mut() {
-            Some(d) if opts.draft_len > 0 => d.propose(model, next, &hidden, pos, opts.draft_len)?,
+        let drafts = match (drafter.as_deref_mut(), &ctx.last) {
+            (Some(d), Some(last)) if opts.draft_len > 0 => d.propose(model, next, &last.hidden, ctx.tokens.len(), opts.draft_len)?,
             _ => Vec::new(),
         };
         stats.drafted += drafts.len();
@@ -224,12 +293,7 @@ pub fn generate<M: CausalModel>(
             if !emit(token, &mut stats, opts, &mut on_token) {
                 return Ok(stats);
             }
-            let out = model.forward(&mut trunk, token)?;
-            if let Some(d) = drafter.as_deref_mut() {
-                d.observe(model, token, &hidden, pos)?;
-            }
-            pos += 1;
-            hidden = out.hidden;
+            let out = ctx.read(model, drafter.as_deref_mut(), token)?;
             let chosen = sample(&out.logits, &opts.sampling, &mut rng);
             let index = fed.len() - 1;
             if index < drafts.len() {
@@ -262,80 +326,4 @@ pub fn greedy<M: CausalModel>(model: &M, prompt: &[u32], n: usize) -> Result<Vec
         true
     })?;
     Ok(out)
-}
-
-/// A [`Generator`] over a single-sequence model (the CPU reference): concurrent requests wait
-/// for the model and run one after another.
-pub struct SerialGenerator<M> {
-    model: std::sync::Mutex<M>,
-}
-
-impl<M> SerialGenerator<M> {
-    pub fn new(model: M) -> Self {
-        Self { model: std::sync::Mutex::new(model) }
-    }
-}
-
-impl<M: CausalModel + Send> Generator for SerialGenerator<M> {
-    fn generate(&self, request: &GenerationRequest, on_token: &mut dyn FnMut(u32) -> bool) -> Result<FinishReason> {
-        let model = self.model.lock().map_err(|_| anyhow::anyhow!("an earlier generation panicked while holding the model"))?;
-        let opts = GenerateOptions {
-            max_new: request.max_new,
-            sampling: request.sampling,
-            seed: request.seed,
-            draft_len: 0,
-            stop: request.stop.clone(),
-        };
-        let mut reason = FinishReason::Length;
-        generate(&*model, None, &request.prompt, &opts, |token| {
-            if !on_token(token) {
-                reason = FinishReason::Cancelled;
-                return false;
-            }
-            if request.stop.contains(&token) {
-                reason = FinishReason::Stop;
-            }
-            true
-        })?;
-        Ok(reason)
-    }
-}
-
-#[cfg(test)]
-mod serial_generator_tests {
-    use super::*;
-
-    const VOCAB: usize = 8;
-
-    /// Always predicts `token + 1`.
-    struct Counter;
-
-    impl CausalModel for Counter {
-        type State = ();
-        fn new_state(&self) -> Self::State {}
-        fn forward(&self, _: &mut Self::State, token: u32) -> Result<Step> {
-            let mut logits = vec![0.0; VOCAB];
-            logits[(token as usize + 1) % VOCAB] = 1.0;
-            Ok(Step { logits, hidden: Vec::new() })
-        }
-    }
-
-    fn run(max_new: usize, cancel_after: usize) -> (Vec<u32>, FinishReason) {
-        let request = GenerationRequest { prompt: vec![0], max_new, sampling: SamplingParams::GREEDY, seed: 0, stop: vec![3] };
-        let mut tokens = Vec::new();
-        let reason = SerialGenerator::new(Counter)
-            .generate(&request, &mut |t| {
-                tokens.push(t);
-                tokens.len() < cancel_after
-            })
-            .unwrap();
-        (tokens, reason)
-    }
-
-    #[test]
-    fn reports_why_generation_ended() {
-        assert_eq!(run(10, usize::MAX), (vec![1, 2, 3], FinishReason::Stop));
-        assert_eq!(run(2, usize::MAX), (vec![1, 2], FinishReason::Length));
-        assert_eq!(run(10, 2), (vec![1, 2], FinishReason::Cancelled));
-    }
 }

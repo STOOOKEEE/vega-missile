@@ -8,7 +8,7 @@
 //! plain decoding with the same random draws.
 
 use anyhow::{bail, Result};
-use missile_model::generate::{GenerationRequest, GenerationStats};
+use missile_model::generate::{GenerationRequest, GenerationStats, LOCAL_CACHE_SCOPE};
 use missile_model::sampling::SamplingParams;
 
 use super::batch::{Batch, BatchOptions, DEFAULT_PREFILL_CHUNK};
@@ -38,7 +38,14 @@ impl HybridEngine<'_> {
         }
         let options = BatchOptions { draft: opts.draft, lookup: opts.lookup, prefill_chunk: DEFAULT_PREFILL_CHUNK };
         let mut batch = Batch::new(self, options)?;
-        let request = GenerationRequest { prompt: prompt.to_vec(), max_new: opts.max_new, sampling: opts.sampling, seed: opts.seed, stop: opts.stop.clone() };
+        let request = GenerationRequest {
+            prompt: prompt.to_vec(),
+            max_new: opts.max_new,
+            sampling: opts.sampling,
+            seed: opts.seed,
+            stop: opts.stop.clone(),
+            cache_scope: LOCAL_CACHE_SCOPE.to_string(),
+        };
         batch.admit(self, SLOT, request, Box::new(on_token))?;
         loop {
             if let Some(done) = batch.step(self)?.pop() {

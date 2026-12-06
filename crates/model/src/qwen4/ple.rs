@@ -5,6 +5,7 @@ use anyhow::Result;
 
 use super::config::PleConfig;
 use super::weights::PleWeights;
+use crate::generate::{f32_bytes, StateBytes};
 use crate::ops::{group_rms_norm, sigmoid, silu};
 use crate::tensor::Matrix;
 
@@ -59,6 +60,12 @@ pub struct PleState {
     window: TokenWindow,
     /// Last `conv_history` normalised gated rows (`hc·n_embd` each), oldest first.
     history: Vec<f32>,
+}
+
+impl StateBytes for PleState {
+    fn bytes(&self) -> usize {
+        std::mem::size_of_val(self.window.previous.as_slice()) + f32_bytes(&self.history)
+    }
 }
 
 impl PleState {

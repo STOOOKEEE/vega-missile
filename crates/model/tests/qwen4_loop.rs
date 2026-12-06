@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{fixture_dir, read_npy};
+use common::{check_prefix_resume, fixture_dir, read_npy, read_prompt};
 use missile_gguf::GgufModel;
 use missile_model::generate::{greedy, CausalModel};
 use missile_model::qwen4::loop_adapter::{CrossPassMixer, LoopAdapter, LoopConfig, LowRank, PassGates, WorkspaceEntry};
@@ -98,4 +98,17 @@ fn closed_gates_reproduce_the_base_model() {
     let moved = ids.iter().zip(&base).filter(|(t, want)| &looped.forward(&mut state, **t).expect("forward").logits != *want).count();
     assert_eq!(moved, ids.len(), "open gates change every token");
     assert_eq!(greedy(&looped, &ids, 4).expect("greedy").len(), 4);
+}
+
+/// The extra passes' memory is part of the snapshot: resuming gives the cold tokens.
+#[test]
+fn prefix_cache_resumes_exactly() {
+    let Some(gguf) = tiny_model() else { return };
+    let model = Qwen4Model::load(&gguf).expect("model");
+    const CORE: (usize, usize) = (2, 6);
+    const MIXER_LAYER: usize = 3;
+    const OPEN_GATE: f32 = 0.3;
+    let adapter = identity_adapter(&model, 3, CORE, MIXER_LAYER, OPEN_GATE);
+    let ids = read_prompt(&fixture_dir("tiny-qwen4").join("prompt.json"));
+    check_prefix_resume(|| LoopedQwen4::new(&model, &adapter).expect("looped"), &ids);
 }

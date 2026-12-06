@@ -10,6 +10,7 @@ use super::attention::{self, KvCache};
 use super::config::Qwen35Config;
 use super::weights::{LayerWeights, MixerWeights, Qwen35Weights};
 use crate::gdn::{self, GdnState};
+use crate::generate::StateBytes;
 use crate::ops::{axpy, rms_norm};
 use crate::qwen4::moe::swiglu;
 use crate::rope::Rope;
@@ -28,6 +29,21 @@ pub struct Qwen35State {
     pub layers: Vec<LayerState>,
     /// Tokens processed so far (= next position).
     pub pos: usize,
+}
+
+impl StateBytes for LayerState {
+    fn bytes(&self) -> usize {
+        match self {
+            LayerState::Linear(s) => s.bytes(),
+            LayerState::Attention(s) => s.bytes(),
+        }
+    }
+}
+
+impl StateBytes for Qwen35State {
+    fn bytes(&self) -> usize {
+        self.layers.iter().map(StateBytes::bytes).sum()
+    }
 }
 
 /// Output of one step: the logits and the row the head read (after the final norm), which the

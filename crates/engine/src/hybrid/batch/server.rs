@@ -16,7 +16,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
-use missile_model::generate::{FinishReason, GenerationRequest, Generator};
+use missile_model::generate::{FinishReason, GenerationOutcome, GenerationRequest, Generator};
 
 use super::{Batch, BatchOptions};
 use crate::hybrid::engine::HybridEngine;
@@ -64,7 +64,16 @@ pub fn batch_generator(engine: HybridEngine<'_>, options: BatchOptions) -> Resul
 }
 
 impl Generator for BatchGenerator {
-    fn generate(&self, request: &GenerationRequest, on_token: &mut dyn FnMut(u32) -> bool) -> Result<FinishReason> {
+    /// The engine has no prefix cache yet: every prompt token is prefilled.
+    fn generate(&self, request: &GenerationRequest, on_token: &mut dyn FnMut(u32) -> bool) -> Result<GenerationOutcome> {
+        let reason = self.run(request, on_token)?;
+        Ok(GenerationOutcome { reason, cached_tokens: 0 })
+    }
+}
+
+impl BatchGenerator {
+    /// Queues `request` and streams its tokens until it ends.
+    fn run(&self, request: &GenerationRequest, on_token: &mut dyn FnMut(u32) -> bool) -> Result<FinishReason> {
         if request.max_new == 0 {
             return Ok(FinishReason::Length);
         }

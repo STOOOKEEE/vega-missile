@@ -26,6 +26,7 @@ Pour un modèle découpé, donner le premier fichier (`…-00001-of-00003.gguf`)
 | `--no-auth` | non | pas de clé ; seulement sur `127.0.0.1` / `::1` |
 | `--max-concurrent-per-key` | `4` | requêtes simultanées par clé ; au-delà : `429` |
 | `--max-tokens` | `8192` | `max_tokens` par défaut **et** plafond (une valeur plus grande est ramenée au plafond) |
+| `--prefix-cache-mib` | `1024` | avec `--cpu` seulement pour l'instant : mémoire du cache de préfixe (états gardés en fin de prompt et de réponse, séparés par clé) ; `0` le coupe. Sur GPU, `cached_tokens` vaut 0 tant que le cache n'y est pas branché. Voir [`CACHE.md`](CACHE.md) |
 
 ## Créer les clés
 
@@ -38,7 +39,7 @@ echo "alice  sk-$(openssl rand -hex 24)" >> keys.txt
 chmod 600 keys.txt
 ```
 
-Le client envoie `Authorization: Bearer sk-…`. La comparaison se fait en temps constant. Le serveur écrit une ligne par requête sur stderr (nom de la clé, tokens du prompt et de la réponse, durée, raison de fin) — jamais le contenu des messages.
+Le client envoie `Authorization: Bearer sk-…`. La comparaison se fait en temps constant. Le serveur écrit une ligne par requête sur stderr (nom de la clé, tokens du prompt dont ceux repris du cache, tokens de la réponse, durée, raison de fin) — jamais le contenu des messages.
 
 ## L'exposer avec un tunnel Cloudflare
 
@@ -116,6 +117,8 @@ for chunk in stream:
 - `max_tokens` ou `max_completion_tokens`, `temperature` (0 = glouton), `top_p`, `top_k`, `min_p`, `seed`, `stop` (jusqu'à 4 chaînes ; la réponse est coupée avant la chaîne), `stream`, `stream_options.include_usage`.
 - Sans `temperature`, l'échantillonnage recommandé par Qwen : 1.0 / top_p 0.95 / top_k 20 avec réflexion, 0.7 / 0.8 / 20 sans.
 - Non pris en charge : `n > 1`, `tool_choice: "required"` ou une fonction imposée, `logprobs`, images, `/v1/completions`. Le champ `model` est accepté mais ignoré (un seul modèle par serveur).
+
+La réponse donne `usage.prompt_tokens_details.cached_tokens` : les tokens du prompt repris du cache de préfixe (pas recalculés).
 
 ## Erreurs et limites
 

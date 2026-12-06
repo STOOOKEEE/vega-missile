@@ -155,6 +155,33 @@ async fn round_trips_a_tool_call() {
     assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
 }
 
+/// Turn 1 (system, user) answered with `reply`, then turn 2 sends the whole exchange back with
+/// the tool result: turn 1's prompt and completion tokens and turn 2's reused prefix.
+async fn two_turns(reply: &'static str) -> (u64, u64, u64) {
+    let server = Server::start(Duration::ZERO, 4, move |prompt| if prompt.contains("<|im_start|>tool\n") { "</think>Sunny.".into() } else { reply.into() }).await;
+    let mut messages = json!([{"role": "system", "content": "You are an agent."}, {"role": "user", "content": "Weather in Paris?"}]);
+    let first = server.chat(json!({"messages": messages, "tools": weather_tool()})).await;
+    let call_id = first["choices"][0]["message"]["tool_calls"][0]["id"].clone();
+    messages.as_array_mut().unwrap().extend([first["choices"][0]["message"].clone(), json!({"role": "tool", "tool_call_id": call_id, "content": "21 °C"})]);
+    let second = server.chat(json!({"messages": messages, "tools": weather_tool()})).await;
+    let usage = |r: &Value, field: &str| r["usage"][field].as_u64().unwrap();
+    (usage(&first, "prompt_tokens"), usage(&first, "completion_tokens"), second["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap())
+}
+
+/// The mock reports the prefix shared with the previous prompt and reply: a tight reply is
+/// re-rendered token for token, while the whitespace the template trims around reasoning and
+/// content makes the history diverge right after turn 1's prompt (which always survives).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_template_keeps_earlier_turns_as_a_prefix() {
+    let tight = "Checking.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let (prompt, completion, cached) = two_turns(tight).await;
+    assert_eq!(cached, prompt + completion);
+
+    let loose = "\nChecking.\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let (prompt, _, cached) = two_turns(loose).await;
+    assert_eq!(cached, prompt);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn checks_keys_and_rejects_bad_requests() {
     let server = Server::start(Duration::ZERO, 4, |_| "ok".into()).await;

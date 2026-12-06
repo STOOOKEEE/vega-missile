@@ -18,7 +18,7 @@ use missile_engine::hybrid::buffers::Slots;
 use missile_engine::hybrid::engine::{HybridEngine, SegmentInput};
 use missile_engine::hybrid::generate::GpuGenerateOptions;
 use missile_gguf::GgufModel;
-use missile_model::generate::{FinishReason, GenerationRequest, Generator};
+use missile_model::generate::{FinishReason, GenerationRequest, Generator, LOCAL_CACHE_SCOPE};
 use missile_model::sampling::SamplingParams;
 
 /// Engine against itself with other step compositions: rounding only (see `qwen4_emulated.rs`).
@@ -43,7 +43,7 @@ fn engine(gguf: &GgufModel, devices: Vec<Gpu>, sequences: usize) -> HybridEngine
 }
 
 fn request(prompt: Vec<u32>, sampling: SamplingParams, seed: u64) -> GenerationRequest {
-    GenerationRequest { prompt, max_new: NEW_TOKENS, sampling, seed, stop: Vec::new() }
+    GenerationRequest { prompt, max_new: NEW_TOKENS, sampling, seed, stop: Vec::new(), cache_scope: LOCAL_CACHE_SCOPE.to_string() }
 }
 
 fn greedy(prompt: Vec<u32>) -> GenerationRequest {
@@ -213,13 +213,13 @@ fn serve<R: Send>(engine: HybridEngine, clients: impl FnOnce(BatchGenerator) -> 
 
 fn generate_all(generator: &dyn Generator, request: &GenerationRequest) -> (Vec<u32>, FinishReason) {
     let mut out = Vec::new();
-    let reason = generator
+    let outcome = generator
         .generate(request, &mut |t| {
             out.push(t);
             true
         })
         .expect("generate");
-    (out, reason)
+    (out, outcome.reason)
 }
 
 /// `generate` from three threads at once gives what sequential calls give.
@@ -261,7 +261,7 @@ fn cancellation_frees_the_slot_for_a_queued_request() {
                     }
                     seen < CANCEL_AFTER
                 })
-                .map(|reason| (reason, seen))
+                .map(|outcome| (outcome.reason, seen))
                 .expect("first request")
             });
             wait_start.recv().expect("first token");
