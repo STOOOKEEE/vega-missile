@@ -63,22 +63,44 @@ impl<'a> Qwen4Model<'a> {
         Qwen4State { layers, ple, pos: 0 }
     }
 
-    /// Embeds `token` into the residual streams (copied into every stream).
-    pub fn embed(&self, token: u32) -> Result<Vec<f32>> {
+    /// The embedding row of `token` (`n_embd` values).
+    pub fn token_embedding(&self, token: u32) -> Result<Vec<f32>> {
         let c = &self.cfg;
         ensure!((token as usize) < c.vocab, "token {token} out of vocabulary");
         let mut e = vec![0.0; c.n_embd];
         self.weights.token_embd.row(token as usize, &mut e)?;
-        Ok(e.repeat(c.hc_count))
+        Ok(e)
+    }
+
+    /// Embeds `token` into the residual streams (copied into every stream).
+    pub fn embed(&self, token: u32) -> Result<Vec<f32>> {
+        Ok(self.token_embedding(token)?.repeat(self.cfg.hc_count))
     }
 
     /// Runs one token through the trunk and the head.
     pub fn step(&self, state: &mut Qwen4State, token: u32) -> Result<StepOutput> {
+        self.step_with_taps(state, token, &[]).map(|(out, _)| out)
+    }
+
+    /// [`Self::step`] that also returns, concatenated, the attention block input (the gated
+    /// residual read, `n_embd` values) of each layer in `taps` (increasing): the target features
+    /// a DFlash drafter reads. The logits and streams are those of `step`.
+    pub fn step_with_taps(&self, state: &mut Qwen4State, token: u32, taps: &[usize]) -> Result<(StepOutput, Vec<f32>)> {
+        let c = &self.cfg;
         let mut r = self.embed(token)?;
-        self.run_layers(0..self.cfg.n_layer, state, &mut r, token)?;
+        let mut features = Vec::with_capacity(taps.len() * c.n_embd);
+        let mut done = 0;
+        for &layer in taps {
+            ensure!(layer >= done && layer < c.n_layer, "tap layers must increase and stay below {}", c.n_layer);
+            ensure!(c.ple.as_ref().is_none_or(|p| p.layer != layer), "cannot tap layer {layer}: the n-gram embedding joins the streams there");
+            self.run_layers(done..layer, state, &mut r, token)?;
+            features.extend(mix(&self.weights.layers[layer].attn_hc, &r, c.hc_count, c.n_embd, c.rms_eps).x);
+            done = layer;
+        }
+        self.run_layers(done..c.n_layer, state, &mut r, token)?;
         state.pos += 1;
         let logits = self.head(&r);
-        Ok(StepOutput { logits, streams: r })
+        Ok((StepOutput { logits, streams: r }, features))
     }
 
     /// Runs the trunk layers `range` on the streams `r` of `token` (PLE first on its layer),
