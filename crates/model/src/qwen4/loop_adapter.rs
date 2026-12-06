@@ -18,6 +18,8 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
+use super::looped::Recurrence;
+use super::streams::{grouped_norm, match_rms, stream_rms};
 use crate::safetensors::SafeTensors;
 
 pub const ADAPTER_JSON: &str = "loop_adapter_mlx.json";
@@ -104,7 +106,7 @@ impl LowRank {
         &self.b_t
     }
 
-    fn apply(&self, x: &[f32]) -> Vec<f32> {
+    pub(crate) fn apply(&self, x: &[f32]) -> Vec<f32> {
         let mut hidden = vec![0.0f32; self.rank];
         for (xi, row) in x.iter().zip(self.a_t.chunks_exact(self.rank)) {
             for (h, &w) in hidden.iter_mut().zip(row) {
@@ -118,28 +120,6 @@ impl LowRank {
             }
         }
         y
-    }
-}
-
-fn stream_rms(stream: &[f32], eps: f32) -> f32 {
-    (stream.iter().map(|v| v * v).sum::<f32>() / stream.len() as f32 + eps).sqrt()
-}
-
-/// RMS norm of each stream of `x`, times `gain`.
-fn grouped_norm(x: &[f32], gain: &[f32], n_embd: usize, eps: f32) -> Vec<f32> {
-    let mut out = Vec::with_capacity(x.len());
-    for (stream, g) in x.chunks_exact(n_embd).zip(gain.chunks_exact(n_embd)) {
-        let inv = 1.0 / stream_rms(stream, eps);
-        out.extend(stream.iter().zip(g).map(|(v, w)| v * inv * w));
-    }
-    out
-}
-
-/// Scales each stream of `delta` to the RMS of the same stream of `reference`.
-fn match_rms(delta: &mut [f32], reference: &[f32], n_embd: usize) {
-    for (d, r) in delta.chunks_exact_mut(n_embd).zip(reference.chunks_exact(n_embd)) {
-        let scale = stream_rms(r, RMS_MATCH_EPS) / stream_rms(d, RMS_MATCH_EPS);
-        d.iter_mut().for_each(|v| *v *= scale);
     }
 }
 
@@ -224,7 +204,7 @@ impl LoopAdapter {
         let mut input = ns.clone();
         input.extend_from_slice(&na);
         let mut delta = self.entry.proj.apply(&input);
-        match_rms(&mut delta, anchor, e);
+        match_rms(&mut delta, anchor, e, RMS_MATCH_EPS);
         let mut out = Vec::with_capacity(anchor.len());
         for ((a_stream, s_stream), (gs, (gm, d))) in
             anchor.chunks_exact(e).zip(ns.chunks_exact(e)).zip(gates.state.chunks_exact(e).zip(gates.mix.chunks_exact(e).zip(delta.chunks_exact(e))))
@@ -245,9 +225,46 @@ impl LoopAdapter {
         let (gamma, one_plus_kappa) = &self.passes[pass - 1].mixers[m];
         let u = grouped_norm(prev, &mixer.norm, self.cfg.n_embd, self.eps);
         let mut delta = mixer.proj.apply(&u);
-        match_rms(&mut delta, x, self.cfg.n_embd);
+        match_rms(&mut delta, x, self.cfg.n_embd, RMS_MATCH_EPS);
         for (((xi, &d), &g), &k) in x.iter_mut().zip(&delta).zip(gamma).zip(one_plus_kappa) {
             *xi = k * *xi + g * d;
         }
     }
+}
+
+impl Recurrence for LoopAdapter {
+    fn config(&self) -> &LoopConfig {
+        &self.cfg
+    }
+
+    fn prompt_split(&self) -> bool {
+        false
+    }
+
+    fn tapped(&self, _layer: usize) -> bool {
+        false
+    }
+
+    fn enter(&self, pass: usize, anchor: &[f32], exits: &[Vec<f32>]) -> Vec<f32> {
+        LoopAdapter::enter(self, pass, anchor, last_exit(exits))
+    }
+
+    fn before_layer(&self, pass: usize, layer: usize, x: &mut [f32], exits: &[Vec<f32>]) {
+        self.mix(pass, layer, x, last_exit(exits));
+    }
+
+    fn after_layer(&self, _pass: usize, _layer: usize, _x: &mut Vec<f32>, _taps: &[Vec<f32>]) {}
+
+    fn leave(&self, mut exits: Vec<Vec<f32>>) -> Vec<f32> {
+        exits.pop().expect("pass 0 always leaves an exit")
+    }
+
+    fn describe(&self) -> String {
+        format!("Looped-Qwen4 v1: layers {}..{} run {} times", self.cfg.core_start, self.cfg.core_end, self.cfg.num_passes)
+    }
+}
+
+/// The bridges read the previous pass's core exit.
+fn last_exit(exits: &[Vec<f32>]) -> &[f32] {
+    exits.last().expect("pass 0 always leaves an exit")
 }

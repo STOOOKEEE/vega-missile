@@ -22,6 +22,9 @@ pub trait CausalModel {
     type State;
     fn new_state(&self) -> Self::State;
     fn forward(&self, state: &mut Self::State, token: u32) -> Result<Step>;
+    /// Called once the prompt has been fed, before the first generated token (models that
+    /// treat prompt and generated tokens differently switch here).
+    fn end_prompt(&self, _state: &mut Self::State) {}
 }
 
 /// A multi-token-prediction head: from a token and the hidden row of the position before it,
@@ -207,6 +210,7 @@ pub fn generate<M: CausalModel>(
         hidden = out.hidden;
         logits = out.logits;
     }
+    model.end_prompt(&mut trunk);
     let mut next = sample(&logits, &opts.sampling, &mut rng);
 
     while stats.generated < opts.max_new {
