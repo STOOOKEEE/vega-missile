@@ -61,6 +61,37 @@ pub struct GenerateOptions {
     pub stop: Vec<u32>,
 }
 
+/// One generation request, as a server hands it to a [`Generator`].
+#[derive(Debug, Clone)]
+pub struct GenerationRequest {
+    pub prompt: Vec<u32>,
+    pub max_new: usize,
+    pub sampling: SamplingParams,
+    pub seed: u64,
+    /// Generation ends after any of these tokens (included in the output).
+    pub stop: Vec<u32>,
+}
+
+/// Why a generation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    /// A stop token was produced.
+    Stop,
+    /// `max_new` tokens were produced.
+    Length,
+    /// The caller's callback returned false.
+    Cancelled,
+}
+
+/// Generates for many callers at once: each call blocks its own thread and streams that
+/// request's tokens, while the implementation may run concurrent requests together (batched
+/// steps read the weights once for all of them).
+pub trait Generator: Send + Sync {
+    /// Streams the new tokens of `request` to `on_token` (false cancels) until a stop token or
+    /// `max_new` tokens; returns why it ended.
+    fn generate(&self, request: &GenerationRequest, on_token: &mut dyn FnMut(u32) -> bool) -> Result<FinishReason>;
+}
+
 /// Proposes tokens to verify. `observe` sees every trunk-verified token with the trunk hidden
 /// row of the position before it; `propose` drafts after `next` (position `pos`) without changing
 /// state.
@@ -231,4 +262,80 @@ pub fn greedy<M: CausalModel>(model: &M, prompt: &[u32], n: usize) -> Result<Vec
         true
     })?;
     Ok(out)
+}
+
+/// A [`Generator`] over a single-sequence model (the CPU reference): concurrent requests wait
+/// for the model and run one after another.
+pub struct SerialGenerator<M> {
+    model: std::sync::Mutex<M>,
+}
+
+impl<M> SerialGenerator<M> {
+    pub fn new(model: M) -> Self {
+        Self { model: std::sync::Mutex::new(model) }
+    }
+}
+
+impl<M: CausalModel + Send> Generator for SerialGenerator<M> {
+    fn generate(&self, request: &GenerationRequest, on_token: &mut dyn FnMut(u32) -> bool) -> Result<FinishReason> {
+        let model = self.model.lock().map_err(|_| anyhow::anyhow!("an earlier generation panicked while holding the model"))?;
+        let opts = GenerateOptions {
+            max_new: request.max_new,
+            sampling: request.sampling,
+            seed: request.seed,
+            draft_len: 0,
+            stop: request.stop.clone(),
+        };
+        let mut reason = FinishReason::Length;
+        generate(&*model, None, &request.prompt, &opts, |token| {
+            if !on_token(token) {
+                reason = FinishReason::Cancelled;
+                return false;
+            }
+            if request.stop.contains(&token) {
+                reason = FinishReason::Stop;
+            }
+            true
+        })?;
+        Ok(reason)
+    }
+}
+
+#[cfg(test)]
+mod serial_generator_tests {
+    use super::*;
+
+    const VOCAB: usize = 8;
+
+    /// Always predicts `token + 1`.
+    struct Counter;
+
+    impl CausalModel for Counter {
+        type State = ();
+        fn new_state(&self) -> Self::State {}
+        fn forward(&self, _: &mut Self::State, token: u32) -> Result<Step> {
+            let mut logits = vec![0.0; VOCAB];
+            logits[(token as usize + 1) % VOCAB] = 1.0;
+            Ok(Step { logits, hidden: Vec::new() })
+        }
+    }
+
+    fn run(max_new: usize, cancel_after: usize) -> (Vec<u32>, FinishReason) {
+        let request = GenerationRequest { prompt: vec![0], max_new, sampling: SamplingParams::GREEDY, seed: 0, stop: vec![3] };
+        let mut tokens = Vec::new();
+        let reason = SerialGenerator::new(Counter)
+            .generate(&request, &mut |t| {
+                tokens.push(t);
+                tokens.len() < cancel_after
+            })
+            .unwrap();
+        (tokens, reason)
+    }
+
+    #[test]
+    fn reports_why_generation_ended() {
+        assert_eq!(run(10, usize::MAX), (vec![1, 2, 3], FinishReason::Stop));
+        assert_eq!(run(2, usize::MAX), (vec![1, 2], FinishReason::Length));
+        assert_eq!(run(10, 2), (vec![1, 2], FinishReason::Cancelled));
+    }
 }

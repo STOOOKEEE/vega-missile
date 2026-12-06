@@ -16,6 +16,16 @@ missile-quant = { workspace = true }
 missile-tokenizer = { workspace = true }
 missile-model = { workspace = true }
 missile-engine = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+fancy-regex = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+subtle = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
 
 [features]
 # `--emulate`: run the GPU engine on the CPU kernel emulator (debugging without a MI50).

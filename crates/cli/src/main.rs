@@ -7,6 +7,7 @@ mod haystack;
 mod inspect;
 mod needle;
 mod score;
+mod serve;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,8 @@ enum Command {
     Score(score::ScoreArgs),
     /// Long-context recall (three needles at 10/50/90 % + a product) and speed on MI50 GPUs.
     Needle(needle::NeedleArgs),
+    /// OpenAI-compatible HTTP server (chat completions, streaming, tool calls).
+    Serve(serve::ServeArgs),
 }
 
 fn main() -> Result<()> {
@@ -46,6 +49,7 @@ fn main() -> Result<()> {
         Command::Bench(args) => gpu::bench(&args),
         Command::Score(args) => score::run(&args),
         Command::Needle(args) => needle::run(&args),
+        Command::Serve(args) => serve::run(&args),
     }
 }
 

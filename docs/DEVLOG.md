@@ -125,3 +125,16 @@ Les entrées précédentes de ce journal gardent l'ancien nom (`opti`).
 **Pourquoi.** La puce des MI50 s'appelle Vega 20, et Vega est aussi la fusée de l'ESA. Le nom est libre sur crates.io et sur GitHub.
 
 **Cheminement.** Remplacements à frontière de mot (`\bopti\b`, `opti_`, `OPTI_`) pour ne pas toucher `Option` ni `optimal`. Les identifiants de crates (`opti_model`…) sont traités avant le préfixe des kernels. Contrôles : le code object gfx906 contient bien les 23 kernels `vm_*`, clippy est propre et les tests passent.
+
+## 2026-12-06 — API compatible OpenAI (`missile serve`)
+
+**Quoi.** `missile serve` expose `/v1/models` et `/v1/chat/completions`, en streaming SSE ou non, avec l'usage des tokens. Le serveur prend en charge les appels d'outils (format XML de Qwen4, converti en `tool_calls` OpenAI), la séparation réflexion (`reasoning_content`) / réponse, `reasoning_effort`, les chaînes `stop`, une clé par personne (`--api-keys`, comparaison en temps constant) et une limite de requêtes simultanées par clé. Il écrit un log par requête sans le contenu des messages, et envoie un battement toutes les 15 s pour que Cloudflare ne coupe pas les longues réponses. Le backend CPU (`--cpu`) marche sur le vrai Qwen4 ; le backend GPU se branche via le trait `Generator` (`crates/model/src/generate.rs`). Doc : `docs/API.md`.
+
+**Pourquoi.** Servir Hermes, le Mac et quelques amis depuis le même serveur, avec n'importe quel client OpenAI.
+
+**Cheminement.**
+- Template de chat porté depuis la référence Python de Qwen (`encoding_qwen4.py`) et vérifié octet par octet sur 17 conversations : outils, résultats d'outils, chaque niveau d'effort, historique de réflexion.
+- Le serveur ne sérialise rien : chaque requête tourne sur son propre thread, et c'est le générateur qui regroupe les requêtes (batching continu dans le moteur GPU).
+- axum + tokio, parce que le streaming SSE et l'annulation à la déconnexion du client y sont simples à faire proprement.
+
+**Bugs & fix.** Le template exige l'ordre des clés JSON de Python : `serde_json` passe en `preserve_order` dans tout le workspace.
