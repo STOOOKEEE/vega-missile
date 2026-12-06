@@ -2,12 +2,12 @@
 //! Pointers are device pointers (host pointers in emulation).
 
 use super::core::{StepInfo, A8, MAX_T};
-use super::{token_grid, Kernel, LaunchDims};
+use super::{segment_grid, token_grid, Kernel, LaunchDims};
 
 /// `GdnStepArgs.gate` values.
 pub const GDN_GATE_SIGMOID: i32 = 0;
 pub const GDN_GATE_SILU: i32 = 1;
-/// Block size of `vm_gdn_step` (grid: `v_heads` blocks).
+/// Block size of `vm_gdn_step` (grid: `(v_heads, min(T, MAX_SEQS))`, one block per head and segment).
 pub const GDN_BLOCK: u32 = 512;
 /// Largest `k_dim` / `v_dim` of `vm_gdn_step`.
 pub const GDN_MAX_DIM: usize = 128;
@@ -48,7 +48,8 @@ pub fn attn_split_for(max_keys: usize) -> i32 {
     max_keys.div_ceil(ATTN_KEYS_PER_SPLIT).clamp(1, ATTN_MAX_SPLIT) as i32
 }
 
-/// Buffer sizes (in elements) the engine allocates for one QSA layer of `capacity` slots.
+/// Buffer sizes (in elements) of one QSA layer: per sequence of `capacity` slots (KV caches,
+/// raw keys, blocks; the engine puts its sequences' buffers end to end) or per step.
 pub mod qsa_buffers {
     use super::{ATTN_PARTIAL_EXTRA, MAX_T};
 
@@ -106,12 +107,12 @@ pub struct GdnStepArgs {
     pub a: *const f32,
     pub dt_bias: *const f32,
     pub norm: *const f32,
-    /// `[conv_slots][C]`, position `p` in slot `p % conv_slots`.
+    /// `[seqs][conv_slots][C]`, position `p` in slot `p % conv_slots`.
     pub conv_ring: *mut f32,
-    /// `[Hv][Dk][Dv]`.
+    /// `[seqs][Hv][Dk][Dv]`.
     pub state: *mut f32,
-    /// `[T][Hv][Dk][Dv]` or null; only for `T ≤ MAX_SNAPSHOTS` (later tokens are not
-    /// written), so the buffer is `[MAX_SNAPSHOTS][Hv][Dk][Dv]`.
+    /// `[seqs][MAX_SNAPSHOTS][Hv][Dk][Dv]` or null: the state after each token of the segments
+    /// of at most `MAX_SNAPSHOTS` tokens (longer segments write none).
     pub snapshots: *mut f32,
     /// `[T][Hv·Dv]`.
     pub out: *mut f32,
@@ -141,7 +142,7 @@ pub struct AttnPrepArgs {
     pub rope_inv_freq: *const f32,
     /// `[T][n_head·head_dim]`.
     pub q_out: *mut f32,
-    /// f16 bits `[slot][n_head_kv][head_dim]`.
+    /// f16 bits `[seqs][seq_slots][n_head_kv][head_dim]`.
     pub k_cache: *mut u16,
     pub v_cache: *mut u16,
     pub qkv_stride: i32,
@@ -150,6 +151,9 @@ pub struct AttnPrepArgs {
     pub head_dim: i32,
     pub rope_dim: i32,
     pub rms_eps: f32,
+    /// Cache slots of one sequence.
+    pub seq_slots: i32,
+    pub pad: i32,
 }
 
 #[repr(C)]
@@ -163,9 +167,9 @@ pub struct QsaIndexArgs {
     pub q_norm: *const f32,
     pub k_norm: *const f32,
     pub rope_inv_freq: *const f32,
-    /// `[raw_rows][dim]` ring, row `slot % raw_rows`.
+    /// `[seqs][raw_rows][dim]` ring, row `slot % raw_rows`.
     pub raw: *mut f32,
-    /// `[block][dim]`.
+    /// `[seqs][max_blocks][dim]`.
     pub blocks: *mut f32,
     /// `[T][max_blocks]`.
     pub scores: *mut f32,
@@ -213,7 +217,8 @@ pub struct AttnDecodeArgs {
     pub n_head_kv: i32,
     pub head_dim: i32,
     pub n_split: i32,
-    pub pad0: i32,
+    /// Cache slots of one sequence.
+    pub seq_slots: i32,
 }
 
 #[repr(C)]
@@ -239,7 +244,11 @@ impl Kernel for GdnStepArgs {
     const NAME: &'static str = "vm_gdn_step";
 
     fn launch_dims(&self) -> LaunchDims {
-        ([count(self.v_heads), 1, 1], [GDN_BLOCK, 1, 1])
+        self.launch_dims_for(MAX_T)
+    }
+
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        ([count(self.v_heads), segment_grid(tokens), 1], [GDN_BLOCK, 1, 1])
     }
 }
 
@@ -259,8 +268,12 @@ impl Kernel for QsaIndexArgs {
     const NAME: &'static str = "vm_qsa_index";
 
     fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
         let tiles = count(self.max_blocks).div_ceil(QSA_TILE_BLOCKS);
-        ([tiles, 1, 1], [QSA_INDEX_BLOCK, 1, 1])
+        ([tiles, segment_grid(tokens), 1], [QSA_INDEX_BLOCK, 1, 1])
     }
 }
 
@@ -312,9 +325,10 @@ mod tests {
         assert_eq!(offset_of!(GdnStepArgs, out_a8), 80);
         assert_eq!(offset_of!(GdnStepArgs, proj_stride), 104);
         assert_eq!(offset_of!(GdnStepArgs, rms_eps), 136);
-        assert_eq!(size_of::<AttnPrepArgs>(), 88);
+        assert_eq!(size_of::<AttnPrepArgs>(), 96);
         assert_eq!(offset_of!(AttnPrepArgs, qkv_stride), 64);
         assert_eq!(offset_of!(AttnPrepArgs, rms_eps), 84);
+        assert_eq!(offset_of!(AttnPrepArgs, seq_slots), 88);
         assert_eq!(size_of::<QsaIndexArgs>(), 112);
         assert_eq!(offset_of!(QsaIndexArgs, raw_rows), 104);
         assert_eq!(offset_of!(QsaIndexArgs, idx_stride), 72);
@@ -325,6 +339,7 @@ mod tests {
         assert_eq!(size_of::<AttnDecodeArgs>(), 80);
         assert_eq!(offset_of!(AttnDecodeArgs, sel_stride), 56);
         assert_eq!(offset_of!(AttnDecodeArgs, n_split), 72);
+        assert_eq!(offset_of!(AttnDecodeArgs, seq_slots), 76);
         assert_eq!(size_of::<AttnMergeArgs>(), 72);
         assert_eq!(offset_of!(AttnMergeArgs, out_a8), 32);
         assert_eq!(offset_of!(AttnMergeArgs, qkv_stride), 56);

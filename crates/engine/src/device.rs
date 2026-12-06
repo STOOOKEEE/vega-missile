@@ -163,6 +163,14 @@ impl DevBytes {
         self.buf.addr()
     }
 
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
     pub fn write(&mut self, gpu: &Gpu, bytes: &[u8]) -> Result<()> {
         gpu.upload(&mut self.buf, bytes)
     }

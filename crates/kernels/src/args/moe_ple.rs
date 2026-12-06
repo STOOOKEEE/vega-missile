@@ -151,7 +151,7 @@ pub struct PleMixArgs {
     pub norm_conv: *const f32,
     /// `[hc·E][PLE_CONV_TAPS]`.
     pub conv: *const f32,
-    /// `[PLE_RING_ROWS][hc·E]`, zeroed at the start of a sequence.
+    /// `[seqs][PLE_RING_ROWS][hc·E]`, a sequence's rows zeroed at its start.
     pub ring: *mut f32,
     pub n_embd: i32,
     pub hc: i32,
@@ -179,7 +179,7 @@ pub struct AllReduce2Link {
     pub peer_flags: *mut u32,
     /// Own flags `[blocks]`, zeroed once.
     pub flags: *const u32,
-    /// Calls per step: the epoch is `seq · epoch_stride + epoch_offset`.
+    /// Calls per step: the epoch is `StepInfo.epoch · epoch_stride + epoch_offset`.
     pub epoch_stride: u32,
     pub epoch_offset: u32,
     /// 0 or 1.

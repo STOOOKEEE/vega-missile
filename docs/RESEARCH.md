@@ -297,3 +297,33 @@ Donc : **1M tokens en Q4_K_M** ; 512K en Q4 + boucle ou en Q8_0 ; 256K en Q8_0 +
 **Vitesse à long contexte (calculée)** : à chaque token, l'indexeur relit les clés de tous les blocs (128 dimensions f32, un bloc pour 4 tokens, 10 couches), en entier sur chaque carte. Ça fait 0,04 Gio par token à 32K, 0,31 Gio à 256K et 1,25 Gio à 1M, à comparer à ~1,55 Gio de poids par carte. Le décodage devrait donc tomber à ~85 % de sa vitesse à 256K et ~55 % à 1M. Deux optimisations à faire : clés de blocs en f16 (÷2), et répartir les blocs entre les 2 cartes (chaque carte garde ses meilleurs candidats, puis on fusionne) pour un ÷2 de plus, soit ~85 % à 1M. Le prefill est peu touché : le score des blocs coûte ~1,3 GFLOP par token à 1M, contre ~6 pour les poids.
 
 **Test de rappel** : `missile needle MODEL --gpus 0,1 --context 1048576 --lengths 32768,262144,524288,1000000`. Le texte de remplissage est synthétique, avec 3 codes secrets à 10/50/90 % de la profondeur ; la question demande les 3 codes et 17 × 23. La commande affiche le rappel, le prefill et le décodage. `--save-prompts DIR --prompts-only` écrit les mêmes prompts pour d'autres moteurs (llama.cpp, `missile generate --raw`). Rien n'est mesuré sur GPU.
+
+## 11. Plusieurs requêtes à la fois (batching continu)
+
+But : servir l'agent Hermes, le Mac et quelques amis en même temps. En décodage, une MI50 attend la mémoire : un pas lit tous les poids non experts et les experts choisis, quel que soit le nombre de tokens qu'il traite. Si un pas sert **B séquences** (un token chacune), les poids sont lus **une fois pour les B** : le débit total monte presque d'un facteur B tant que la mémoire domine.
+
+**Modèle de débit (calculé, Qwen4-35B-A3B Q4_K_M, 2 cartes en TP, 1,6 To/s au total)**. Un pas de B tokens lit :
+- les poids hors experts, une fois : ~2,7 Go ;
+- les experts distincts choisis par les B tokens : `256·(1−(1−8/256)^B)` par couche, ~0,07 Go par expert sur les 40 couches ;
+- l'état de chaque séquence : état GDN lu et réécrit (~126 Mo) et le K/V (~40 Mo à 4K de contexte), soit ~0,17 Go par séquence.
+
+Avec `L` le coût fixe d'un pas (lancements, synchronisations ; ~5 ms supposés tant que rien n'est mesuré) :
+
+| B | Experts lus / couche | Octets par pas | Pas (mémoire seule) | Débit total, mémoire seule | Débit total avec L = 5 ms | Par requête |
+|---|---|---|---|---|---|---|
+| 1 | 8 | 3,5 Go | 2,2 ms | 464 tok/s | 140 tok/s | 140 |
+| 2 | 16 | 4,2 Go | 2,6 ms | 767 tok/s | 263 tok/s | 131 |
+| 4 | 31 | 5,6 Go | 3,5 ms | 1150 tok/s | 472 tok/s | 118 |
+| 8 | 57 | 8,2 Go | 5,1 ms | 1570 tok/s | 792 tok/s | 99 |
+| 16 | 102 | 12,7 Go | 7,9 ms | 2020 tok/s | 1240 tok/s | 77 |
+
+Le coût fixe se partage aussi entre les B séquences : c'est lui qui rend le batching le plus rentable sur MI50. Chaque requête ralentit un peu (union des experts, états), le total monte fort. Au-delà de 8 tokens, les projections passent du GEMV au GEMM en tuiles (fait pour le prefill) : à mesurer sur les cartes.
+
+**Règles du moteur** (`hybrid/batch`) :
+- un pas = un segment par séquence (au plus 16 séquences, 64 tokens) ; chaque séquence garde son état (GDN, K/V, indexeur, PLE, boucle, tête MTP) ;
+- prefill par morceaux : quand d'autres séquences décodent, un pas prend au plus 32 tokens de prompt, pour que leur pas ne dure pas autant qu'un prefill de 64 ;
+- **brouillons** (MTP, lookup) : au plus `8/B − 1` par séquence, pour que le pas de vérification reste ≤ 8 tokens, donc dans le GEMV où chaque poids est lu une fois. Une séquence seule vérifie jusqu'à 7 brouillons, deux en vérifient 3, trois ou quatre 1, à partir de cinq on ne fait plus de brouillons : le pas est déjà plein de tokens utiles, et un brouillon refusé y coûte autant qu'un token d'une autre requête. La règle est simple et prudente ; elle sera ajustée avec des mesures (`missile bench --parallel N`) ;
+- sortie exacte : chaque séquence tire ses tokens avec son propre générateur, ligne par ligne, et ne garde un brouillon que s'il égale le choix du tronc. Elle donne donc la même suite que seule (vérifié en émulation : mêmes tokens, logits à l'arrondi près).
+
+**Mémoire par séquence et par carte (TP 2, calculée)** : états GDN 30 Mio + **instantanés 240 Mio** (8 états par couche pour le retour arrière) + anneaux ~40 Mio, plus ~11 Kio par token de contexte (K/V et blocs de l'indexeur des 10 couches QSA). Exemple : 8 séquences × 32K = ~5 Gio par carte. Le moteur affiche au chargement la part réellement réservée (`sequence_bytes`). Les instantanés pourraient être partagés entre séquences si besoin de place (une seule vérification à la fois par séquence, mais toutes dans le même pas : non fait).
+

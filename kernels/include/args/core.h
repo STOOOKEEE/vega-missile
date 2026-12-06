@@ -3,10 +3,12 @@
 #pragma once
 
 // Most tokens of one step (prompt chunks); speculative verification uses at most
-// VM_MAX_SNAPSHOTS of them, the GDN per-token snapshots are sized by it.
+// VM_MAX_SNAPSHOTS tokens per sequence, the GDN per-token snapshots are sized by it.
 #define VM_MAX_T 64
 #define VM_MAX_SNAPSHOTS 8
 #define VM_QBLOCK 32
+// Most sequences served at once, hence most segments of one step.
+#define VM_MAX_SEQS 16
 
 // Matrix formats (`Mat.format`), see docs/KERNELS.md.
 #define VM_W8 0
@@ -14,15 +16,34 @@
 #define VM_F16 2
 #define VM_F32 3
 
-// Per-step values, in device memory so that a recorded graph replays unchanged.
-struct StepInfo {
-    int32_t n_tokens;  // T
-    int32_t pos0;      // rotary position of the first token of the step
-    int32_t slot0;     // KV slot of the first token
-    uint32_t seq;      // monotonic step counter (cross-device flags)
-    int32_t tokens[VM_MAX_T];
+// The tokens of one sequence in a step: rows [first, first + n_tokens) of the step, in
+// order, at rotary positions pos0.. and cache slots slot0.. of sequence `sequence`.
+struct Segment {
+    int32_t first;
+    int32_t n_tokens;
+    int32_t sequence;
+    int32_t pos0;
+    int32_t slot0;
 };
-static_assert(sizeof(StepInfo) == 16 + 4 * VM_MAX_T, "keep in sync with missile_kernels::args::core::StepInfo");
+static_assert(sizeof(Segment) == 20, "keep in sync with missile_kernels::args::core::Segment");
+
+// Per-step values, in device memory so that a recorded graph replays unchanged. A step is a
+// list of segments (one per sequence, at most one segment per sequence); kernels that only
+// transform rows see the flat token list, kernels that touch a sequence's state read its
+// segment or the per-token arrays.
+struct StepInfo {
+    int32_t n_tokens;              // T, all segments
+    int32_t n_segments;
+    uint32_t epoch;                // monotonic step counter (cross-device flags)
+    int32_t pad;
+    int32_t tokens[VM_MAX_T];
+    int32_t pos[VM_MAX_T];         // rotary position of each token
+    int32_t slot[VM_MAX_T];        // cache slot of each token within its sequence
+    int32_t sequence[VM_MAX_T];    // sequence of each token
+    Segment segments[VM_MAX_SEQS];
+};
+static_assert(sizeof(StepInfo) == 16 + 16 * VM_MAX_T + 20 * VM_MAX_SEQS,
+              "keep in sync with missile_kernels::args::core::StepInfo");
 
 // Row-major weight matrix. `stride` (row pitch, >= cols, multiple of 32) counts code bytes
 // for W8 and elements for W4/F16/F32; `scales`/`mins` are f16 `[rows][cols/32]`.

@@ -1,13 +1,17 @@
 //! Shared device structures and arguments of the generic kernels (mirrors
 //! `kernels/include/args/core.h`). Pointers are device pointers (host pointers in emulation).
 
+use anyhow::{ensure, Context, Result};
+
 use super::{token_grid, Kernel, LaunchDims};
 
 /// Most tokens processed by one step (`VM_MAX_T`).
 pub const MAX_T: usize = 64;
-/// Most tokens of a step with GDN snapshots, i.e. of a speculative verification
+/// Most tokens of a sequence in a step with GDN snapshots, i.e. of a speculative verification
 /// (`VM_MAX_SNAPSHOTS`).
 pub const MAX_SNAPSHOTS: usize = 8;
+/// Most sequences served at once, hence most segments of a step (`VM_MAX_SEQS`).
+pub const MAX_SEQS: usize = 16;
 /// Elements per quantization block (`VM_QBLOCK`).
 pub const QBLOCK: usize = 32;
 
@@ -55,21 +59,94 @@ fn select_dims(vocab: i32, tokens: usize) -> LaunchDims {
     ([blocks(vocab, TOPK_CHUNK), token_grid(tokens), 1], [TOPK_BLOCK, 1, 1])
 }
 
-/// Per-step values read by the kernels from device memory.
+/// The tokens of one sequence in a step: rows `first..first + n_tokens` of the step, in order,
+/// at rotary positions `pos0..` and cache slots `slot0..` of sequence `sequence`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Segment {
+    pub first: i32,
+    pub n_tokens: i32,
+    pub sequence: i32,
+    pub pos0: i32,
+    pub slot0: i32,
+}
+
+/// Per-step values read by the kernels from device memory: the segments (one per sequence)
+/// and the same information per token.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct StepInfo {
     pub n_tokens: i32,
-    pub pos0: i32,
-    pub slot0: i32,
+    pub n_segments: i32,
     /// Monotonic step counter (cross-device flags).
-    pub seq: u32,
+    pub epoch: u32,
+    pub pad: i32,
     pub tokens: [i32; MAX_T],
+    /// Rotary position of each token.
+    pub pos: [i32; MAX_T],
+    /// Cache slot of each token within its sequence.
+    pub slot: [i32; MAX_T],
+    /// Sequence of each token.
+    pub sequence: [i32; MAX_T],
+    pub segments: [Segment; MAX_SEQS],
 }
 
 impl Default for StepInfo {
     fn default() -> Self {
-        Self { n_tokens: 0, pos0: 0, slot0: 0, seq: 0, tokens: [0; MAX_T] }
+        Self::new(0)
+    }
+}
+
+impl StepInfo {
+    /// An empty step with the cross-device counter `epoch`.
+    pub fn new(epoch: u32) -> Self {
+        Self {
+            n_tokens: 0,
+            n_segments: 0,
+            epoch,
+            pad: 0,
+            tokens: [0; MAX_T],
+            pos: [0; MAX_T],
+            slot: [0; MAX_T],
+            sequence: [0; MAX_T],
+            segments: [Segment::default(); MAX_SEQS],
+        }
+    }
+
+    /// A step of one sequence (sequence 0) whose first token is at `pos0` and in slot `slot0`.
+    pub fn single(tokens: &[u32], pos0: usize, slot0: usize) -> Result<Self> {
+        let mut step = Self::new(0);
+        step.push_segment(0, pos0, slot0, tokens)?;
+        Ok(step)
+    }
+
+    /// Appends the tokens of `sequence` (absent from the step so far) as the next segment.
+    pub fn push_segment(&mut self, sequence: usize, pos0: usize, slot0: usize, tokens: &[u32]) -> Result<()> {
+        let (first, n) = (self.n_tokens as usize, tokens.len());
+        ensure!(n > 0, "empty segment");
+        ensure!(first + n <= MAX_T, "{} tokens per step (at most {MAX_T})", first + n);
+        ensure!((self.n_segments as usize) < MAX_SEQS, "more than {MAX_SEQS} segments in a step");
+        ensure!(sequence < MAX_SEQS, "sequence {sequence} (at most {MAX_SEQS})");
+        let seq = sequence as i32;
+        ensure!(self.segments[..self.n_segments as usize].iter().all(|s| s.sequence != seq), "sequence {sequence} twice in a step");
+        let pos0 = i32::try_from(pos0).context("position")?;
+        let slot0 = i32::try_from(slot0).context("cache slot")?;
+        for (i, &token) in tokens.iter().enumerate() {
+            let row = first + i;
+            self.tokens[row] = i32::try_from(token).context("token id")?;
+            self.pos[row] = pos0 + i as i32;
+            self.slot[row] = slot0 + i as i32;
+            self.sequence[row] = seq;
+        }
+        self.segments[self.n_segments as usize] = Segment { first: first as i32, n_tokens: n as i32, sequence: seq, pos0, slot0 };
+        self.n_segments += 1;
+        self.n_tokens += n as i32;
+        Ok(())
+    }
+
+    /// The segments of the step.
+    pub fn segments(&self) -> &[Segment] {
+        &self.segments[..self.n_segments.max(0) as usize]
     }
 }
 
@@ -321,9 +398,13 @@ mod tests {
 
     #[test]
     fn layouts_match_the_c_structs() {
-        assert_eq!(size_of::<StepInfo>(), 16 + 4 * MAX_T);
-        assert_eq!(offset_of!(StepInfo, seq), 12);
+        assert_eq!(size_of::<Segment>(), 20);
+        assert_eq!(size_of::<StepInfo>(), 16 + 16 * MAX_T + 20 * MAX_SEQS);
+        assert_eq!(offset_of!(StepInfo, epoch), 8);
         assert_eq!(offset_of!(StepInfo, tokens), 16);
+        assert_eq!(offset_of!(StepInfo, pos), 16 + 4 * MAX_T);
+        assert_eq!(offset_of!(StepInfo, sequence), 16 + 12 * MAX_T);
+        assert_eq!(offset_of!(StepInfo, segments), 16 + 16 * MAX_T);
         assert_eq!(size_of::<Mat>(), 40);
         assert_eq!(offset_of!(Mat, rows), 24);
         assert_eq!(offset_of!(Mat, format), 36);
@@ -354,6 +435,20 @@ mod tests {
         assert_eq!(offset_of!(ArgmaxArgs, vocab), 48);
         assert_eq!(size_of::<TopkArgs>(), 64);
         assert_eq!(offset_of!(TopkArgs, k), 60);
+    }
+
+    #[test]
+    fn segments_fill_the_per_token_arrays() {
+        let mut step = StepInfo::new(7);
+        step.push_segment(3, 10, 4, &[5, 6]).unwrap();
+        step.push_segment(1, 0, 0, &[9]).unwrap();
+        assert_eq!(step.n_tokens, 3);
+        assert_eq!(&step.pos[..3], &[10, 11, 0]);
+        assert_eq!(&step.slot[..3], &[4, 5, 0]);
+        assert_eq!(&step.sequence[..3], &[3, 3, 1]);
+        assert_eq!(step.segments()[1], Segment { first: 2, n_tokens: 1, sequence: 1, pos0: 0, slot0: 0 });
+        assert!(step.push_segment(3, 0, 0, &[1]).is_err(), "a sequence appears once per step");
+        assert!(step.push_segment(2, 0, 0, &[0; MAX_T]).is_err(), "at most MAX_T tokens");
     }
 
     #[test]

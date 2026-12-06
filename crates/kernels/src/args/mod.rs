@@ -32,6 +32,12 @@ pub(crate) fn token_grid(tokens: usize) -> u32 {
     tokens as u32
 }
 
+/// Grid size along a per-segment dimension for a step of `tokens` tokens: a step has at most
+/// one segment per token and at most `MAX_SEQS` segments (blocks past `n_segments` exit).
+pub(crate) fn segment_grid(tokens: usize) -> u32 {
+    token_grid(tokens).min(core::MAX_SEQS as u32)
+}
+
 /// Block size `vm_smoke_axpy` is compiled for (`SMOKE_AXPY_BLOCK` in smoke.hip).
 pub const SMOKE_AXPY_BLOCK: u32 = 256;
 

@@ -1,16 +1,32 @@
-//! Device buffers of one shard: activations of a step and per-layer memory.
+//! Device buffers of one shard: activations of a step and per-layer memory of every sequence.
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use missile_kernels::args::core::{topk_parts, MAX_SNAPSHOTS, MAX_T, TOPK_MAX_K};
 use missile_kernels::args::gdn_attn::{attn_split_for, gdn_conv_slots, qsa_buffers, QSA_DENSE};
 use missile_kernels::args::moe_ple::{moe_h_stride, PLE_RING_ROWS};
 use super::upload::{DevFfn, DevMixer, DevRead, DevWeights};
 use crate::arch::ArchDims;
 use crate::device::{DevA8, DevBytes, DevF32, DevI32};
-use crate::gpu::Gpu;
+use crate::gpu::{Buffer, Gpu};
 
 /// Bytes of one f16 KV element.
 const F16_BYTES: usize = 2;
+const F32_BYTES: usize = size_of::<f32>();
+
+/// Sequences an engine serves at once and the tokens reserved for each of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slots {
+    pub sequences: usize,
+    /// Positions of one sequence (KV cache slots).
+    pub capacity: usize,
+}
+
+impl Slots {
+    /// One sequence of `capacity` tokens.
+    pub fn single(capacity: usize) -> Self {
+        Self { sequences: 1, capacity }
+    }
+}
 
 /// Widths of the step buffers of one shard.
 #[derive(Debug, Clone, Copy)]
@@ -32,12 +48,14 @@ pub struct Dims {
     pub sel_stride: usize,
     pub max_blocks: usize,
     pub capacity: usize,
+    pub sequences: usize,
     pub ple_dim: usize,
     pub ple_kv_stride: usize,
 }
 
 impl Dims {
-    pub fn new(arch: &ArchDims, w: &DevWeights, capacity: usize) -> Self {
+    pub fn new(arch: &ArchDims, w: &DevWeights, slots: Slots) -> Self {
+        let capacity = slots.capacity;
         let (mut proj, mut o, mut index) = (0, 0, 0);
         for l in &w.layers {
             match &l.mixer {
@@ -84,6 +102,7 @@ impl Dims {
             sel_stride,
             max_blocks,
             capacity,
+            sequences: slots.sequences,
             ple_dim,
             ple_kv_stride: if ple_dim > 0 { arch.hc_width() + arch.n_embd } else { 0 },
         }
@@ -190,50 +209,41 @@ impl Activations {
     }
 }
 
-/// Per-layer memory of one sequence.
+/// Per-layer memory of every sequence, one sequence's region after the other.
 pub enum LayerMemory {
     Linear {
         conv_ring: DevF32,
         state: DevF32,
-        /// State after each of the first `MAX_SNAPSHOTS` tokens of a verification step (rollback).
+        /// State after each of the first `MAX_SNAPSHOTS` tokens of a sequence in a verification
+        /// step (rollback), `[sequences][MAX_SNAPSHOTS][state]`.
         snapshots: DevF32,
     },
     Attention {
         k_cache: DevBytes,
         v_cache: DevBytes,
-        /// Indexer keys (QSA layers only, empty otherwise).
+        /// Indexer keys (QSA layers only, one float otherwise).
         raw: DevF32,
         blocks: DevF32,
     },
 }
 
 impl LayerMemory {
-    /// Forgets the sequence: recurrent state and convolution history back to zero. Attention
-    /// caches need no clearing (a slot is always written before it is read).
-    pub fn clear(&mut self, gpu: &Gpu) -> Result<()> {
-        if let Self::Linear { conv_ring, state, .. } = self {
-            gpu.zero(conv_ring.buffer_mut())?;
-            gpu.zero(state.buffer_mut())?;
-        }
-        Ok(())
-    }
-
-    pub fn new(gpu: &Gpu, arch: &ArchDims, mixer: &DevMixer, capacity: usize) -> Result<Self> {
-        let g = &arch.gdn;
+    pub fn new(gpu: &Gpu, arch: &ArchDims, mixer: &DevMixer, slots: Slots) -> Result<Self> {
+        let (g, seqs, capacity) = (&arch.gdn, slots.sequences, slots.capacity);
         Ok(match mixer {
             DevMixer::Linear(lin) => {
                 let channels = 2 * lin.local_k_heads * g.k_dim + lin.local_v_heads * g.v_dim;
                 let state = lin.local_v_heads * g.k_dim * g.v_dim;
                 Self::Linear {
-                    conv_ring: DevF32::zeros(gpu, gdn_conv_slots(g.conv_kernel) * channels)?,
-                    state: DevF32::zeros(gpu, state)?,
-                    snapshots: DevF32::zeros(gpu, MAX_SNAPSHOTS * state)?,
+                    conv_ring: DevF32::zeros(gpu, seqs * gdn_conv_slots(g.conv_kernel) * channels)?,
+                    state: DevF32::zeros(gpu, seqs * state)?,
+                    snapshots: DevF32::zeros(gpu, seqs * MAX_SNAPSHOTS * state)?,
                 }
             }
             DevMixer::Attention(a) => {
-                let kv = qsa_buffers::kv_cache(capacity, a.local_kv_heads, arch.head_dim) * F16_BYTES;
+                let kv = seqs * qsa_buffers::kv_cache(capacity, a.local_kv_heads, arch.head_dim) * F16_BYTES;
                 let (raw, blocks) = match (arch.indexer, &a.indexer) {
-                    (Some(ix), Some(_)) => (qsa_buffers::raw_keys(ix.ratio, ix.dim), qsa_buffers::blocks(capacity, ix.ratio, ix.dim)),
+                    (Some(ix), Some(_)) => (seqs * qsa_buffers::raw_keys(ix.ratio, ix.dim), seqs * qsa_buffers::blocks(capacity, ix.ratio, ix.dim)),
                     _ => (1, 1),
                 };
                 Self::Attention {
@@ -245,9 +255,50 @@ impl LayerMemory {
             }
         })
     }
+
+    /// Bytes allocated for every sequence.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Linear { conv_ring, state, snapshots } => (conv_ring.len() + state.len() + snapshots.len()) * F32_BYTES,
+            Self::Attention { k_cache, v_cache, raw, blocks } => k_cache.len() + v_cache.len() + (raw.len() + blocks.len()) * F32_BYTES,
+        }
+    }
+
+    /// Bytes of the regions [`Self::clear`] zeroes for one sequence.
+    pub fn cleared_bytes(&self, sequences: usize) -> usize {
+        match self {
+            Self::Linear { conv_ring, state, .. } => (conv_ring.len().max(state.len()) / sequences) * F32_BYTES,
+            Self::Attention { .. } => 0,
+        }
+    }
+
+    /// Forgets sequence `seq`: its recurrent state and convolution history back to zero (copied
+    /// from `zeros`). Attention caches need no clearing (a slot is always written before it is
+    /// read).
+    pub fn clear(&mut self, gpu: &Gpu, seq: usize, sequences: usize, zeros: &Buffer) -> Result<()> {
+        if let Self::Linear { conv_ring, state, .. } = self {
+            for buf in [conv_ring, state] {
+                let bytes = buf.len() / sequences * F32_BYTES;
+                ensure!(bytes <= zeros.len(), "zero source of {} bytes for a {bytes}-byte region", zeros.len());
+                gpu.copy_region(buf.buffer_mut(), seq * bytes, zeros, 0, bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores the recurrent state of `seq` to the one after token `keep - 1` of its segment in
+    /// the last (snapshotted) step.
+    pub fn restore(&mut self, gpu: &Gpu, seq: usize, sequences: usize, keep: usize) -> Result<()> {
+        ensure!((1..=MAX_SNAPSHOTS).contains(&keep), "no snapshot after token {keep}");
+        if let Self::Linear { state, snapshots, .. } = self {
+            let bytes = state.len() / sequences * F32_BYTES;
+            gpu.copy_region(state.buffer_mut(), seq * bytes, snapshots.buffer(), (seq * MAX_SNAPSHOTS + keep - 1) * bytes, bytes)?;
+        }
+        Ok(())
+    }
 }
 
-/// PLE convolution history ring, `[PLE_RING_ROWS][hc·E]`.
-pub fn ple_ring(gpu: &Gpu, arch: &ArchDims) -> Result<Option<DevF32>> {
-    arch.ple.as_ref().map(|_| DevF32::zeros(gpu, PLE_RING_ROWS * arch.hc_width())).transpose()
+/// PLE convolution history rings of every sequence, `[sequences][PLE_RING_ROWS][hc·E]`.
+pub fn ple_ring(gpu: &Gpu, arch: &ArchDims, sequences: usize) -> Result<Option<DevF32>> {
+    arch.ple.as_ref().map(|_| DevF32::zeros(gpu, sequences * PLE_RING_ROWS * arch.hc_width())).transpose()
 }

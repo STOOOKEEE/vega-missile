@@ -7,7 +7,8 @@ mod common;
 
 use common::{check_within, fixture_in, logits_by_steps, prompt, CAPACITY};
 use missile_engine::gpu::Gpu;
-use missile_engine::hybrid::engine::HybridEngine;
+use missile_engine::hybrid::buffers::Slots;
+use missile_engine::hybrid::engine::{HybridEngine, SegmentInput};
 use missile_engine::hybrid::generate::GpuGenerateOptions;
 use missile_gguf::GgufModel;
 use missile_model::generate::CausalModel;
@@ -186,4 +187,36 @@ fn reset_restarts_the_sequence() {
     engine.forward(&ids[..3], false).expect("more context");
     engine.reset().expect("reset");
     assert_eq!(run(&mut engine), first, "logits after reset");
+}
+
+/// Two sequences in shared steps (one prefilling while the other decodes), each with its own
+/// memory in every extra pass: each gets the logits it gets alone with the same step sizes.
+#[test]
+fn looped_batch_matches_each_sequence_alone() {
+    let Some(gguf) = common::open("tiny-qwen4", "tiny-qwen4-f32-v4k.gguf") else { return };
+    let model = Qwen4Model::load(&gguf).expect("cpu model");
+    let adapter = adapter(&model);
+    let all = prompt(20);
+    let ids = [&all[..10], &all[10..]];
+    // Tokens of each sequence per step.
+    const STEPS: [[usize; 2]; 3] = [[4, 0], [1, 6], [5, 4]];
+    let mut engine = HybridEngine::load_with(&gguf, vec![Gpu::emulated(0)], Slots { sequences: 2, capacity: CAPACITY }, None).expect("engine");
+    engine.attach_loop(&adapter).expect("attach loop");
+    let mut got = vec![Vec::new(); 2];
+    let mut fed = [0; 2];
+    for counts in STEPS {
+        let segments: Vec<SegmentInput> =
+            (0..2).rev().filter(|&s| counts[s] > 0).map(|s| SegmentInput { sequence: s, tokens: &ids[s][fed[s]..fed[s] + counts[s]] }).collect();
+        engine.step(&segments, false).expect("step");
+        let logits = engine.logits().expect("logits");
+        for seg in &segments {
+            got[seg.sequence].extend_from_slice(&logits[engine.rows(seg.sequence).expect("rows")]);
+            fed[seg.sequence] += seg.tokens.len();
+        }
+    }
+    for (s, seq_ids) in ids.iter().enumerate() {
+        let steps: Vec<usize> = STEPS.iter().map(|c| c[s]).filter(|&n| n > 0).collect();
+        let alone = engine_logits(&gguf, &adapter, vec![Gpu::emulated(0)], seq_ids, &steps);
+        check_within(&got[s], &alone, &format!("looped sequence {s} batched against alone"), SAME_KERNELS_MEDIAN, SAME_KERNELS_WORST);
+    }
 }

@@ -1,57 +1,58 @@
-//! Device buffers of the MTP head on one shard.
+//! Device buffers of the MTP head on one shard. One head call runs one token for each of up to
+//! `sequences` sequences; its input rows `h` are gathered into `h_in` before the call.
 
-use anyhow::Result;
-use missile_kernels::args::core::{StepInfo, GEMV_MAX_T};
+use anyhow::{ensure, Result};
+use missile_kernels::args::core::MAX_T;
 
-use super::buffers::LayerMemory;
+use super::buffers::{LayerMemory, Slots};
+use super::step::DevStep;
 use super::upload::DevMtp;
 use crate::arch::ArchDims;
-use crate::device::{DevA8, DevBytes, DevF32};
+use crate::device::{DevA8, DevF32};
 use crate::gpu::Gpu;
-
-/// Tokens of one head call: the head reads `hc` stream rows per token through one GEMV, which
-/// takes at most `GEMV_MAX_T` rows.
-pub const MTP_TOKENS_PER_CALL: usize = 1;
 
 pub struct MtpParts {
     pub w: DevMtp,
     pub mem: LayerMemory,
-    /// The head's own residual streams `[hc·E]` (the `h` of the next draft step).
+    /// The head's own residual streams `[B][hc·E]` (the `h` of the next draft step).
     pub r: DevF32,
-    pub step: DevBytes,
-    /// Same step seen as `hc` rows (one per stream) by the stream-wise GEMV.
-    pub rows_step: DevBytes,
+    pub step: DevStep,
+    /// Same step seen as `hc` rows per token (one per stream) by the stream-wise projection.
+    pub rows_step: DevStep,
     pub e: DevF32,
     pub e_n: DevF32,
     pub e_q: DevA8,
     pub h_n: DevF32,
     pub h_q: DevA8,
     pub ye: DevF32,
-    /// The head's final normed row (the `h` of the next draft step of single-stream models).
+    /// The head's final normed rows (the `h` of the next draft step of single-stream models).
     pub normed: DevF32,
-    /// MTP input of the last verified trunk position (the `h` of the next head call).
+    /// MTP input of the last verified trunk position of each sequence `[sequences][hc·E]`.
     pub h_prev: DevF32,
+    /// Inputs `h` of the current call `[B][hc·E]`.
+    pub h_in: DevF32,
 }
 
 impl MtpParts {
-    pub fn new(gpu: &Gpu, arch: &ArchDims, w: DevMtp, capacity: usize) -> Result<Self> {
-        let (e, hc, t) = (arch.n_embd, arch.hc, MTP_TOKENS_PER_CALL);
-        anyhow::ensure!(t * hc <= GEMV_MAX_T, "MTP stream rows exceed one GEMV");
-        let mem = LayerMemory::new(gpu, arch, &w.layer.mixer, capacity)?;
+    pub fn new(gpu: &Gpu, arch: &ArchDims, w: DevMtp, slots: Slots) -> Result<Self> {
+        let (e, hc, b) = (arch.n_embd, arch.hc, slots.sequences);
+        ensure!(b * hc <= MAX_T, "{b} sequences × {hc} streams exceed one MTP step ({MAX_T} rows)");
+        let mem = LayerMemory::new(gpu, arch, &w.layer.mixer, slots)?;
         Ok(Self {
             w,
             mem,
-            r: DevF32::zeros(gpu, t * hc * e)?,
-            step: DevBytes::zeros(gpu, size_of::<StepInfo>())?,
-            rows_step: DevBytes::zeros(gpu, size_of::<StepInfo>())?,
-            e: DevF32::zeros(gpu, t * e)?,
-            e_n: DevF32::zeros(gpu, t * e)?,
-            e_q: DevA8::zeros(gpu, t, e)?,
-            h_n: DevF32::zeros(gpu, t * hc * e)?,
-            h_q: DevA8::zeros(gpu, t * hc, e)?,
-            ye: DevF32::zeros(gpu, t * e)?,
-            normed: DevF32::zeros(gpu, t * e)?,
-            h_prev: DevF32::zeros(gpu, hc * e)?,
+            r: DevF32::zeros(gpu, b * hc * e)?,
+            step: DevStep::new(gpu)?,
+            rows_step: DevStep::new(gpu)?,
+            e: DevF32::zeros(gpu, b * e)?,
+            e_n: DevF32::zeros(gpu, b * e)?,
+            e_q: DevA8::zeros(gpu, b, e)?,
+            h_n: DevF32::zeros(gpu, b * hc * e)?,
+            h_q: DevA8::zeros(gpu, b * hc, e)?,
+            ye: DevF32::zeros(gpu, b * e)?,
+            normed: DevF32::zeros(gpu, b * e)?,
+            h_prev: DevF32::zeros(gpu, b * hc * e)?,
+            h_in: DevF32::zeros(gpu, b * hc * e)?,
         })
     }
 }

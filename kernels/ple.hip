@@ -1,7 +1,7 @@
 // N-gram embedding (PLE) mix into the residual streams. Reference: missile_model::qwen4::ple::apply
 // (after the key/value projections of the n-gram rows).
 //
-// One block per stream s; for each token in order:
+// One block per stream s; for each token in order (each token uses its own sequence's ring):
 //   g = σ(sgn(s)·√max(|s|, floor)), s = rmsnorm(key_s)·rmsnorm(R_s) / √E,
 //   gated = g·value, x = rms(gated)·norm_conv, ring[pos % rows] = x,
 //   conv = Σ_k w_k · x[pos − (taps−1−k)·dilation], R_s += gated + silu(conv).
@@ -41,15 +41,15 @@ VM_DEVICE int32_t ple_ring_slot(int32_t pos, int32_t back) {
     return (pos + PLE_RING_ROWS - back) % PLE_RING_ROWS;
 }
 
-// Pushes x at `pos` and returns the dilated causal convolution of channel `ch`.
-VM_DEVICE float ple_conv(const PleMixArgs& a, int32_t width, int32_t ch, int32_t pos, float x) {
-    a.ring[(size_t)ple_ring_slot(pos, 0) * width + ch] = x;
+// Pushes x at `pos` of `ring` and returns the dilated causal convolution of channel `ch`.
+VM_DEVICE float ple_conv(const PleMixArgs& a, float* ring, int32_t width, int32_t ch, int32_t pos, float x) {
+    ring[(size_t)ple_ring_slot(pos, 0) * width + ch] = x;
     const float* w = a.conv + (size_t)ch * PLE_CONV_TAPS;
     float acc = w[PLE_CONV_TAPS - 1] * x;
 #pragma unroll
     for (int32_t k = 0; k < PLE_CONV_TAPS - 1; ++k) {
         const int32_t back = (PLE_CONV_TAPS - 1 - k) * PLE_DILATION;
-        acc += w[k] * a.ring[(size_t)ple_ring_slot(pos, back) * width + ch];
+        acc += w[k] * ring[(size_t)ple_ring_slot(pos, back) * width + ch];
     }
     return acc;
 }
@@ -77,11 +77,12 @@ VM_KERNEL __launch_bounds__(PLE_MIX_BLOCK) void vm_ple_mix(const PleMixArgs a) {
         const float gate = ple_gate(sums, n_embd, a.eps);
         const float inv_gated_rms = ple_inv_rms(gate * gate * sums.value_sq, n_embd, a.eps);
 
-        const int32_t pos = a.step->pos0 + t;
+        const int32_t pos = a.step->pos[t];
+        float* ring = a.ring + (size_t)a.step->sequence[t] * PLE_RING_ROWS * width;
         for (int32_t c = thread_x(); c < n_embd; c += PLE_MIX_BLOCK) {
             const int32_t ch = stream + c;
             const float gated = gate * value[c];
-            const float conv = ple_conv(a, width, ch, pos, gated * inv_gated_rms * a.norm_conv[ch]);
+            const float conv = ple_conv(a, ring, width, ch, pos, gated * inv_gated_rms * a.norm_conv[ch]);
             r[ch] += gated + fast_silu(conv);
         }
     }

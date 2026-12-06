@@ -12,7 +12,7 @@ use missile_kernels::args::loop_mix::LoopMixArgs;
 use missile_model::qwen4::loop_adapter::{LoopAdapter, LowRank, PassGates, RMS_MATCH_EPS};
 
 use super::blocks::{Act, Ctx};
-use super::buffers::LayerMemory;
+use super::buffers::{LayerMemory, Slots};
 use super::shard::ShardRunner;
 use super::upload::DevLayer;
 use crate::arch::ArchDims;
@@ -78,7 +78,7 @@ pub struct DevRecurrence {
     entry: DevLowRank,
     mixers: Vec<DevBridgeMixer>,
     gates: Vec<DevPassGates>,
-    /// Per extra pass, the memory of each core layer.
+    /// Per extra pass, the memory of each core layer (every sequence).
     pub memory: Vec<Vec<LayerMemory>>,
     anchor: DevF32,
     prev: DevF32,
@@ -122,10 +122,10 @@ impl RecurrenceMats {
 }
 
 impl DevRecurrence {
-    pub fn new(gpu: &Gpu, m: &RecurrenceMats, arch: &ArchDims, layers: &[DevLayer], capacity: usize) -> Result<Self> {
+    pub fn new(gpu: &Gpu, m: &RecurrenceMats, arch: &ArchDims, layers: &[DevLayer], slots: Slots) -> Result<Self> {
         ensure!(m.mixers.iter().all(|(_, _, p)| p.up.cols == m.rank), "bridges of different ranks");
         let width = arch.hc_width();
-        let core_memory = || m.core.clone().map(|l| LayerMemory::new(gpu, arch, &layers[l].mixer, capacity)).collect::<Result<Vec<_>>>();
+        let core_memory = || m.core.clone().map(|l| LayerMemory::new(gpu, arch, &layers[l].mixer, slots)).collect::<Result<Vec<_>>>();
         let gates = m
             .gates
             .iter()

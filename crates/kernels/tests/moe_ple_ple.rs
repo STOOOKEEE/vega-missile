@@ -1,8 +1,9 @@
-//! Emulated `vm_ple_mix` against missile_model::qwen4::ple::apply over consecutive tokens.
+//! Emulated `vm_ple_mix` against missile_model::qwen4::ple::apply over consecutive tokens, for one
+//! sequence and for steps mixing several sequences (one ring each).
 
 mod moe_ple_util;
 
-use missile_kernels::args::core::MAX_T;
+use missile_kernels::args::core::{StepInfo, MAX_T};
 use missile_kernels::args::moe_ple::{PleMixArgs, PLE_CONV_TAPS, PLE_DILATION, PLE_RING_ROWS};
 use missile_kernels::emu;
 use missile_model::qwen4::config::PleConfig;
@@ -105,7 +106,7 @@ fn ple_mix_matches_reference_over_a_hundred_tokens() {
     let mut ring = vec![0f32; PLE_RING_ROWS * WIDTH];
 
     let mut pos0 = 0;
-    for (seq, &n_tokens) in STEP_TOKENS.iter().enumerate() {
+    for (epoch, &n_tokens) in STEP_TOKENS.iter().enumerate() {
         let tokens: Vec<u32> = (0..n_tokens).map(|_| (rng.uniform(1.0).abs() * VOCAB as f32) as u32).collect();
         let kv: Vec<f32> = tokens.iter().flat_map(|&t| key_value(&w, &cfg, &mut window, t)).collect();
         let mut r = rng.vec(n_tokens * WIDTH, 1.0);
@@ -114,7 +115,7 @@ fn ple_mix_matches_reference_over_a_hundred_tokens() {
             ple::apply(&w, &cfg, &mut reference_state, rt, token, N_EMBD, EPS).unwrap();
         }
 
-        let step = step_info(n_tokens, pos0, seq as u32);
+        let step = step_info(n_tokens, pos0, epoch as u32);
         let args = PleMixArgs {
             step: &step,
             kv: kv.as_ptr(),
@@ -130,7 +131,64 @@ fn ple_mix_matches_reference_over_a_hundred_tokens() {
             eps: EPS,
         };
         emu::run(&args).unwrap();
-        assert_close(&r, &expected, TOL, &format!("R after step {seq}"));
+        assert_close(&r, &expected, TOL, &format!("R after step {epoch}"));
         pos0 += n_tokens as i32;
+    }
+}
+
+/// One sequence's n-gram window, reference state and next position.
+struct Sequence {
+    window: TokenWindow,
+    reference: PleState,
+    pos: usize,
+}
+
+/// Three sequences in steps of several segments (`STEPS[i][s]` tokens of sequence `s`, 0:
+/// absent, later sequences first in the step): each must match its own reference.
+#[test]
+fn ple_mix_keeps_one_ring_per_sequence() {
+    const STEPS: [[usize; 3]; 6] = [[1, 0, 0], [3, 20, 0], [8, 1, 1], [1, 40, 6], [24, 1, 30], [1, 2, 3]];
+    let mut rng = Rng::new(0x91e_0002);
+    let cfg = config();
+    let weights = Weights::random(&mut rng, &cfg);
+    let w = weights.reference(&cfg);
+    let mut sequences: Vec<Sequence> =
+        (0..STEPS[0].len()).map(|_| Sequence { window: TokenWindow::new(&cfg), reference: PleState::new(&cfg, WIDTH), pos: 0 }).collect();
+    let mut ring = vec![0f32; sequences.len() * PLE_RING_ROWS * WIDTH];
+
+    for (i, counts) in STEPS.iter().enumerate() {
+        let mut step = StepInfo::new(i as u32);
+        let (mut kv, mut r) = (Vec::new(), Vec::new());
+        let mut expected = Vec::new();
+        for (s, &n) in counts.iter().enumerate().rev().filter(|&(_, &n)| n > 0) {
+            let seq = &mut sequences[s];
+            let tokens: Vec<u32> = (0..n).map(|_| (rng.uniform(1.0).abs() * VOCAB as f32) as u32).collect();
+            step.push_segment(s, seq.pos, seq.pos, &tokens).unwrap();
+            for &token in &tokens {
+                kv.extend(key_value(&w, &cfg, &mut seq.window, token));
+                let input = rng.vec(WIDTH, 1.0);
+                let mut out = input.clone();
+                ple::apply(&w, &cfg, &mut seq.reference, &mut out, token, N_EMBD, EPS).unwrap();
+                r.extend(input);
+                expected.extend(out);
+            }
+            seq.pos += n;
+        }
+        let args = PleMixArgs {
+            step: &step,
+            kv: kv.as_ptr(),
+            r: r.as_mut_ptr(),
+            norm_key: weights.norm_key.as_ptr(),
+            norm_query: weights.norm_query.as_ptr(),
+            norm_conv: weights.norm_conv.as_ptr(),
+            conv: weights.conv.as_ptr(),
+            ring: ring.as_mut_ptr(),
+            n_embd: N_EMBD as i32,
+            hc: HC as i32,
+            kv_stride: KV_STRIDE as i32,
+            eps: EPS,
+        };
+        emu::run(&args).unwrap();
+        assert_close(&r, &expected, TOL, &format!("R after step {i}"));
     }
 }

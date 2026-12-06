@@ -78,8 +78,8 @@ VM_KERNEL __launch_bounds__(ATTN_PREP_BLOCK) void vm_attn_prep(const AttnPrepArg
     if (t >= a.step->n_tokens) return;
     int32_t index = (int32_t)block_x();
     int32_t d_head = a.head_dim;
-    int32_t pos = a.step->pos0 + t;
-    size_t slot = (size_t)(a.step->slot0 + t);
+    int32_t pos = a.step->pos[t];
+    size_t slot = (size_t)a.step->sequence[t] * a.seq_slots + a.step->slot[t];
     uint32_t lane = lane_id();
     const float* row = a.qkv + (size_t)t * a.qkv_stride;
     const float* k_section = row + (size_t)a.n_head * 2 * d_head;
@@ -158,6 +158,9 @@ struct QsaIndexShared {
 };
 
 struct QsaIndexStep {
+    float* raw;          // the sequence's raw key ring
+    float* blocks;       // the sequence's compressed keys
+    int32_t first;       // step row of the segment's first token
     int32_t n_tokens;
     int32_t slot0;
     int32_t pos0;
@@ -182,8 +185,8 @@ VM_DEVICE QsaRange qsa_range(int32_t first, int32_t end, int32_t max_n) {
 
 // Raw index key value of `slot`: from this step's input, else from the raw cache.
 VM_DEVICE float qsa_raw_key(const QsaIndexArgs& a, const QsaIndexStep& s, int32_t slot, int32_t d) {
-    if (slot >= s.slot0) return a.idx_k[(size_t)(slot - s.slot0) * a.idx_stride + d];
-    return a.raw[(size_t)(slot % a.raw_rows) * a.dim + d];
+    if (slot >= s.slot0) return a.idx_k[(size_t)(s.first + slot - s.slot0) * a.idx_stride + d];
+    return s.raw[(size_t)(slot % a.raw_rows) * a.dim + d];
 }
 
 VM_DEVICE void qsa_store_raw(const QsaIndexArgs& a, const QsaIndexStep& s) {
@@ -191,7 +194,8 @@ VM_DEVICE void qsa_store_raw(const QsaIndexArgs& a, const QsaIndexStep& s) {
     for (int32_t e = (int32_t)thread_x(); e < total; e += QSA_INDEX_BLOCK) {
         int32_t t = e / a.dim;
         int32_t d = e % a.dim;
-        a.raw[(size_t)((s.slot0 + t) % a.raw_rows) * a.dim + d] = a.idx_k[(size_t)t * a.idx_stride + d];
+        s.raw[(size_t)((s.slot0 + t) % a.raw_rows) * a.dim + d] =
+            a.idx_k[(size_t)(s.first + t) * a.idx_stride + d];
     }
 }
 
@@ -234,11 +238,12 @@ VM_DEVICE void qsa_rotate_fresh(const QsaIndexArgs& a, const QsaIndexStep& s, Qs
     }
 }
 
-VM_DEVICE void qsa_store_fresh(const QsaIndexArgs& a, QsaRange blocks, const QsaIndexShared& sh) {
+VM_DEVICE void qsa_store_fresh(const QsaIndexArgs& a, const QsaIndexStep& s, QsaRange blocks,
+                                 const QsaIndexShared& sh) {
     int32_t total = blocks.n * a.dim;
     for (int32_t e = (int32_t)thread_x(); e < total; e += QSA_INDEX_BLOCK) {
         int32_t n = e / a.dim;
-        a.blocks[(size_t)(blocks.first + n) * a.dim + e % a.dim] = sh.fresh[n][e % a.dim];
+        s.blocks[(size_t)(blocks.first + n) * a.dim + e % a.dim] = sh.fresh[n][e % a.dim];
     }
 }
 
@@ -251,7 +256,7 @@ VM_DEVICE void qsa_compress_tile(const QsaIndexArgs& a, const QsaIndexStep& s, Q
         __syncthreads();
         qsa_rotate_fresh(a, s, blocks, sh);
         __syncthreads();
-        qsa_store_fresh(a, blocks, sh);
+        qsa_store_fresh(a, s, blocks, sh);
         __syncthreads();
     }
 }
@@ -263,7 +268,8 @@ VM_DEVICE void qsa_prepare_queries(const QsaIndexArgs& a, const QsaIndexStep& s,
     for (int32_t task = (int32_t)wave_id(); task < tokens.n * a.n_heads; task += QSA_INDEX_WAVES) {
         int32_t t = task / a.n_heads;
         int32_t h = task % a.n_heads;
-        const float* src = a.idx_q + (size_t)(tokens.first + t) * a.idx_stride + (size_t)h * a.dim;
+        const float* src =
+            a.idx_q + (size_t)(s.first + tokens.first + t) * a.idx_stride + (size_t)h * a.dim;
         float x[QSA_DIMS_PER_LANE];
         float sum_sq = 0.0f;
 #pragma unroll
@@ -296,7 +302,7 @@ VM_DEVICE void qsa_load_tile(const QsaIndexArgs& a, const QsaIndexStep& s, int32
         int32_t local = e / QSA_CHUNK;
         int32_t d = d0 + e % QSA_CHUNK;
         int32_t b = s.tile_first + local;
-        sh.tile[local][e % QSA_CHUNK] = b < s.after ? a.blocks[(size_t)b * a.dim + d] : 0.0f;
+        sh.tile[local][e % QSA_CHUNK] = b < s.after ? s.blocks[(size_t)b * a.dim + d] : 0.0f;
     }
 }
 
@@ -336,15 +342,21 @@ VM_DEVICE void qsa_score(const QsaIndexArgs& a, const QsaIndexStep& s, QsaRange 
     for (int32_t h = 0; h < QSA_MAX_HEADS; ++h) {
         if (h < a.n_heads) score += __builtin_fmaxf(acc[h], 0.0f);
     }
-    a.scores[(size_t)token * a.max_blocks + b] = score * (1.0f / __builtin_sqrtf((float)a.dim));
+    a.scores[(size_t)(s.first + token) * a.max_blocks + b] = score * (1.0f / __builtin_sqrtf((float)a.dim));
 }
 
 VM_KERNEL __launch_bounds__(QSA_INDEX_BLOCK) void vm_qsa_index(const QsaIndexArgs a) {
     __shared__ QsaIndexShared sh;
+    int32_t segment = (int32_t)block_y();
+    if (segment >= a.step->n_segments) return;
+    const Segment seg = a.step->segments[segment];
     QsaIndexStep s;
-    s.n_tokens = a.step->n_tokens;
-    s.slot0 = a.step->slot0;
-    s.pos0 = a.step->pos0;
+    s.raw = a.raw + (size_t)seg.sequence * a.raw_rows * a.dim;
+    s.blocks = a.blocks + (size_t)seg.sequence * a.max_blocks * a.dim;
+    s.first = seg.first;
+    s.n_tokens = seg.n_tokens;
+    s.slot0 = seg.slot0;
+    s.pos0 = seg.pos0;
     s.first_pos = s.pos0 - s.slot0;
     s.before = s.slot0 / a.ratio;
     s.after = (s.slot0 + s.n_tokens) / a.ratio;
@@ -450,7 +462,7 @@ VM_KERNEL __launch_bounds__(QSA_SELECT_BLOCK) void vm_qsa_select(const QsaSelect
     int32_t t = (int32_t)block_x();
     if (t >= a.step->n_tokens) return;
     int32_t tid = (int32_t)thread_x();
-    int32_t slot = a.step->slot0 + t;
+    int32_t slot = a.step->slot[t];
     int32_t complete = (slot + 1) / a.ratio;
     if (complete <= a.block_budget) {
         if (tid == 0) a.n_sel[t] = QSA_DENSE;
@@ -574,7 +586,10 @@ VM_KERNEL __launch_bounds__(ATTN_DECODE_BLOCK) void vm_attn_decode(const AttnDec
     int32_t first_head = (int32_t)wave_id() * heads_per_wave;
     if (first_head >= group) return;
 
-    int32_t slot = a.step->slot0 + t;
+    int32_t slot = a.step->slot[t];
+    size_t kv_row = (size_t)a.n_head_kv * a.head_dim;
+    const half* k_cache = a.k_cache + (size_t)a.step->sequence[t] * a.seq_slots * kv_row;
+    const half* v_cache = a.v_cache + (size_t)a.step->sequence[t] * a.seq_slots * kv_row;
     int32_t n_sel = a.n_sel[t];
     int32_t n = n_sel < 0 ? slot + 1 : n_sel;
     int32_t chunk = (n + a.n_split - 1) / a.n_split;
@@ -605,14 +620,13 @@ VM_KERNEL __launch_bounds__(ATTN_DECODE_BLOCK) void vm_attn_decode(const AttnDec
         }
     }
 
-    size_t kv_row = (size_t)a.n_head_kv * a.head_dim;
     for (int32_t base = lo; base < hi; base += ATTN_ROWS_PER_WAVE) {
         int32_t index = base + row;
         bool key_live = index < hi;
         int32_t key_slot = key_live ? (n_sel < 0 ? index : sel[index]) : 0;
         size_t offset = (size_t)key_slot * kv_row + (size_t)kv_head * a.head_dim + d0;
-        const half* k = a.k_cache + offset;
-        const half* v = a.v_cache + offset;
+        const half* k = k_cache + offset;
+        const half* v = v_cache + offset;
 
         float dot[ATTN_HEADS_PER_WAVE];
 #pragma unroll

@@ -10,7 +10,7 @@
 #define ALLREDUCE2_BUFFERS 2
 
 VM_DEVICE uint32_t allreduce2_epoch(const StepInfo* step, const AllReduce2Link& link) {
-    return step->seq * link.epoch_stride + link.epoch_offset;
+    return step->epoch * link.epoch_stride + link.epoch_offset;
 }
 
 // Columns [begin, end) of the block.

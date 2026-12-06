@@ -8,8 +8,10 @@
 #define GDN_GATE_SIGMOID 0
 #define GDN_GATE_SILU 1
 
-// vm_gdn_step: grid v_heads blocks x GDN_BLOCK threads. Limits: k_dim <= 128, v_dim <= 128,
-// k_dim a multiple of 16; the A8 output needs v_dim a multiple of 32.
+// vm_gdn_step: grid (v_heads, min(T, VM_MAX_SEQS)) blocks x GDN_BLOCK threads, one block per
+// (value head, segment). Limits: k_dim <= 128, v_dim <= 128, k_dim a multiple of 16; the A8
+// output needs v_dim a multiple of 32. Per-sequence buffers follow each other: sequence s
+// starts at s * (one sequence's size).
 struct GdnStepArgs {
     const StepInfo* step;
     const float* proj;       // [T][proj_stride]: q k v (conv channels) | z (Hv*Dv) | beta (Hv) | alpha (Hv)
@@ -17,10 +19,11 @@ struct GdnStepArgs {
     const float* a;          // [Hv] -exp(A_log)
     const float* dt_bias;    // [Hv]
     const float* norm;       // [Dv] gated RMS norm gain
-    float* conv_ring;        // [conv_slots][C], position p in slot p % conv_slots
-    float* state;            // [Hv][Dk][Dv]
-    float* snapshots;        // [T][Hv][Dk][Dv] state after each token, or null; only for
-                             // T <= VM_MAX_SNAPSHOTS (later tokens are not written)
+    float* conv_ring;        // [seqs][conv_slots][C], position p in slot p % conv_slots
+    float* state;            // [seqs][Hv][Dk][Dv]
+    float* snapshots;        // [seqs][VM_MAX_SNAPSHOTS][Hv][Dk][Dv] state after each token of a
+                             // segment of at most VM_MAX_SNAPSHOTS tokens (longer segments write
+                             // none), or null
     float* out;              // [T][Hv*Dv]
     A8 out_a8;               // A8 of out (q null: not written)
     int32_t proj_stride;
@@ -40,7 +43,8 @@ static_assert(sizeof(GdnStepArgs) == 144, "keep in sync with missile_kernels::Gd
 // ---------------------------------------------------------------------------------------
 // Attention (QSA)
 // ---------------------------------------------------------------------------------------
-// vm_attn_prep: grid (n_head + 2 * n_head_kv, T) x ATTN_PREP_BLOCK threads.
+// vm_attn_prep: grid (n_head + 2 * n_head_kv, T) x ATTN_PREP_BLOCK threads. Token t goes to
+// slot step->slot[t] of sequence step->sequence[t] at rotary position step->pos[t].
 // Limits: head_dim <= 256, rope_dim <= head_dim, rope_dim even.
 struct AttnPrepArgs {
     const StepInfo* step;
@@ -49,18 +53,21 @@ struct AttnPrepArgs {
     const float* k_norm;         // [D]
     const float* rope_inv_freq;  // [rope_dim/2], Rope::new
     float* q_out;                // [T][Hq*D] normalised and rotated queries
-    half* k_cache;               // [slot][Hkv][D]
-    half* v_cache;               // [slot][Hkv][D]
+    half* k_cache;               // [seqs][seq_slots][Hkv][D]
+    half* v_cache;               // [seqs][seq_slots][Hkv][D]
     int32_t qkv_stride;
     int32_t n_head;
     int32_t n_head_kv;
     int32_t head_dim;
     int32_t rope_dim;
     float rms_eps;
+    int32_t seq_slots;           // cache slots of one sequence
+    int32_t pad;
 };
-static_assert(sizeof(AttnPrepArgs) == 88, "keep in sync with missile_kernels::AttnPrepArgs");
+static_assert(sizeof(AttnPrepArgs) == 96, "keep in sync with missile_kernels::AttnPrepArgs");
 
-// vm_qsa_index: grid ceil(max_blocks / QSA_TILE_BLOCKS) x QSA_INDEX_BLOCK threads.
+// vm_qsa_index: grid (ceil(max_blocks / QSA_TILE_BLOCKS), min(T, VM_MAX_SEQS)) x
+// QSA_INDEX_BLOCK threads: one block per (tile of compressed blocks, segment).
 // Limits: dim <= 128 and a multiple of 16, n_heads <= 8, n_heads * dim <= 512.
 struct QsaIndexArgs {
     const StepInfo* step;
@@ -69,8 +76,8 @@ struct QsaIndexArgs {
     const float* q_norm;         // [dim]
     const float* k_norm;         // [dim]
     const float* rope_inv_freq;  // [rope_dim/2]
-    float* raw;                  // [raw_rows][dim] ring of raw index keys, row slot % raw_rows
-    float* blocks;               // [block][dim] compressed keys
+    float* raw;                  // [seqs][raw_rows][dim] ring of raw index keys, row slot % raw_rows
+    float* blocks;               // [seqs][max_blocks][dim] compressed keys
     float* scores;               // [T][max_blocks], written for sparse tokens only
     int32_t idx_stride;
     int32_t n_heads;
@@ -78,7 +85,7 @@ struct QsaIndexArgs {
     int32_t rope_dim;
     int32_t ratio;
     int32_t block_budget;        // budget / ratio
-    int32_t max_blocks;          // capacity / ratio
+    int32_t max_blocks;          // capacity / ratio (of one sequence)
     float rms_eps;
     // Rows of `raw`, at least ratio - 1 + VM_MAX_T: a block only reads the raw keys of its own
     // slots, so a step (or a rolled-back one) never overwrites a row still to be read.
@@ -87,7 +94,7 @@ struct QsaIndexArgs {
 };
 static_assert(sizeof(QsaIndexArgs) == 112, "keep in sync with missile_kernels::QsaIndexArgs");
 
-// vm_qsa_select: grid T x QSA_SELECT_BLOCK threads. Exact top-k by radix select:
+// vm_qsa_select: grid T x QSA_SELECT_BLOCK threads (token t at slot step->slot[t]). Exact top-k by radix select:
 // any number of blocks below 2^31 (only the scores buffer bounds it).
 struct QsaSelectArgs {
     const StepInfo* step;
@@ -101,14 +108,15 @@ struct QsaSelectArgs {
 };
 static_assert(sizeof(QsaSelectArgs) == 48, "keep in sync with missile_kernels::QsaSelectArgs");
 
-// vm_attn_decode: grid (n_head_kv * n_split, T) x ATTN_DECODE_BLOCK threads.
+// vm_attn_decode: grid (n_head_kv * n_split, T) x ATTN_DECODE_BLOCK threads; token t attends
+// to the slots of its own sequence step->sequence[t] up to step->slot[t].
 // Limits: head_dim <= 256 and a multiple of 16, n_head / n_head_kv <= 8.
 struct AttnDecodeArgs {
     const StepInfo* step;
     const float* q;              // [T][Hq*D]
-    const half* k_cache;         // [slot][Hkv][D]
+    const half* k_cache;         // [seqs][seq_slots][Hkv][D]
     const half* v_cache;
-    const int32_t* sel;          // [T][sel_stride]
+    const int32_t* sel;          // [T][sel_stride] slots within the token's sequence
     const int32_t* n_sel;        // [T]
     float* partial;              // [T][Hq][n_split][D + 2]: acc[D], m, l
     int32_t sel_stride;
@@ -116,7 +124,7 @@ struct AttnDecodeArgs {
     int32_t n_head_kv;
     int32_t head_dim;
     int32_t n_split;
-    int32_t pad0;
+    int32_t seq_slots;           // cache slots of one sequence
 };
 static_assert(sizeof(AttnDecodeArgs) == 80, "keep in sync with missile_kernels::AttnDecodeArgs");
 

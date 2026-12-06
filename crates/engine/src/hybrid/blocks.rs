@@ -4,7 +4,7 @@
 use anyhow::{bail, ensure, Result};
 use missile_kernels::args::core::{
     ArgmaxArgs, GemmArgs, GemvArgs, GroupNormQuantArgs, HcInjectArgs, HcUpMixArgs, Mat, QuantizeA8Args, StepInfo, TopkArgs, A8, FORMAT_W4, FORMAT_W8,
-    GEMV_MAX_T, MAX_SNAPSHOTS, QBLOCK, TOPK_MAX_K,
+    GEMV_MAX_T, QBLOCK, TOPK_MAX_K,
 };
 use missile_kernels::args::gdn_attn::{
     gdn_conv_slots, qsa_buffers, AttnDecodeArgs, AttnMergeArgs, AttnPrepArgs, GdnStepArgs, QsaIndexArgs, QsaSelectArgs, GDN_GATE_SIGMOID, GDN_GATE_SILU,
@@ -201,7 +201,6 @@ impl ShardRunner {
         let o = Act { q: self.a.oq.view(), f: self.a.o.ptr() };
         match (&layer.mixer, mem) {
             (DevMixer::Linear(g), LayerMemory::Linear { conv_ring, state, snapshots: snap }) => {
-                ensure!(!snapshots || cx.t <= MAX_SNAPSHOTS, "GDN snapshots for {} tokens", cx.t);
                 self.gdn(cx, g, conv_ring, state, if snapshots { snap.ptr() } else { std::ptr::null_mut() })?;
                 self.project(cx, &g.out.mat(), o, self.a.y.ptr(), 0, self.d.n_embd)?;
             }
@@ -281,6 +280,8 @@ impl ShardRunner {
             head_dim: c.head_dim as i32,
             rope_dim: c.rope_dim as i32,
             rms_eps: c.rms_eps,
+            seq_slots: self.d.capacity as i32,
+            pad: 0,
         };
         self.gpu.run(&prep, cx.t)?;
         if let Some(ix) = &at.indexer {
@@ -299,7 +300,7 @@ impl ShardRunner {
             n_head_kv: kv_heads,
             head_dim: c.head_dim as i32,
             n_split: self.d.n_split as i32,
-            pad0: 0,
+            seq_slots: self.d.capacity as i32,
         };
         self.gpu.run(&decode, cx.t)?;
         let merge = AttnMergeArgs {

@@ -1,6 +1,7 @@
 // Gated DeltaNet step (reference: missile_model::gdn::step without its projections).
 //
-// One block per value head processes the T tokens of the step in order. The fp32 head state
+// One block per (value head, segment) processes the segment's tokens in order with the state of
+// the segment's sequence (blocks past the step's segments exit). The fp32 head state
 // (Dk x Dv) lives in registers for the whole step: GDN_KK_SPLIT threads share one value column
 // and each owns Dk / GDN_KK_SPLIT of its rows; partial dot products over the rows are combined
 // with quad DPP moves. Per token q/k sit in LDS split per row quarter with a padded stride so
@@ -38,14 +39,16 @@ struct GdnShared {
     float y[GDN_DOUBLE_BUFFER][GDN_MAX_DV];
 };
 
-// Per-launch geometry of one head.
+// Per-launch geometry of one head and segment.
 struct GdnHead {
     int32_t head;      // value head j
     int32_t k_head;    // j % k_heads
     int32_t rows;      // state rows per thread (Dk / GDN_KK_SPLIT)
     int32_t channels;  // conv channels of the whole layer
+    int32_t first;     // step row of the segment's first token
     int32_t pos0;
     int32_t n_tokens;
+    float* conv_ring;  // the sequence's ring
 };
 
 // Tokens [t0, t0 + n) of the step, staged in LDS together (local index t - t0).
@@ -71,9 +74,9 @@ VM_DEVICE int32_t gdn_channel(const GdnStepArgs& a, const GdnHead& h, int32_t i)
 // Raw conv input of channel `c` at position `p`: current-step tokens come from proj, older
 // ones from the ring, positions before the sequence start are zero.
 VM_DEVICE float gdn_conv_input(const GdnStepArgs& a, const GdnHead& h, int32_t c, int32_t p) {
-    if (p >= h.pos0) return a.proj[(size_t)(p - h.pos0) * a.proj_stride + c];
+    if (p >= h.pos0) return a.proj[(size_t)(h.first + p - h.pos0) * a.proj_stride + c];
     if (p < 0) return 0.0f;
-    return a.conv_ring[(size_t)(p % a.conv_slots) * h.channels + c];
+    return h.conv_ring[(size_t)(p % a.conv_slots) * h.channels + c];
 }
 
 VM_DEVICE void gdn_store_qk(float4 (*dst)[GDN_KK_SPLIT][GDN_QUARTER_VECS], int32_t t, int32_t kk,
@@ -118,14 +121,14 @@ VM_DEVICE void gdn_convolve(const GdnStepArgs& a, const GdnHead& h, const GdnTil
     if (!owns_channel) return;
     for (int32_t t = tile.t0; t < tile.t0 + tile.n; ++t) {
         int32_t slot = (h.pos0 + t) % a.conv_slots;
-        a.conv_ring[(size_t)slot * h.channels + c] = a.proj[(size_t)t * a.proj_stride + c];
+        h.conv_ring[(size_t)slot * h.channels + c] = a.proj[(size_t)(h.first + t) * a.proj_stride + c];
     }
 }
 
 VM_DEVICE void gdn_gates(const GdnStepArgs& a, const GdnHead& h, const GdnTile& tile, GdnShared& sh) {
     int32_t t = (int32_t)thread_x();
     if (t >= tile.n) return;
-    const float* row = a.proj + (size_t)(tile.t0 + t) * a.proj_stride + h.channels + a.v_heads * a.v_dim;
+    const float* row = a.proj + (size_t)(h.first + tile.t0 + t) * a.proj_stride + h.channels + a.v_heads * a.v_dim;
     float beta = row[h.head];
     float alpha = row[a.v_heads + h.head];
     sh.beta[t] = gdn_sigmoid(beta);
@@ -163,13 +166,18 @@ VM_DEVICE float gdn_output_gate(int32_t gate, float z) {
 
 VM_KERNEL __launch_bounds__(GDN_BLOCK) void vm_gdn_step(const GdnStepArgs a) {
     __shared__ GdnShared sh;
+    int32_t segment = (int32_t)block_y();
+    if (segment >= a.step->n_segments) return;
+    const Segment seg = a.step->segments[segment];
     GdnHead h;
     h.head = (int32_t)block_x();
     h.k_head = h.head % a.k_heads;
     h.rows = a.k_dim / GDN_KK_SPLIT;
     h.channels = 2 * a.k_heads * a.k_dim + a.v_heads * a.v_dim;
-    h.pos0 = a.step->pos0;
-    h.n_tokens = a.step->n_tokens;
+    h.first = seg.first;
+    h.pos0 = seg.pos0;
+    h.n_tokens = seg.n_tokens;
+    h.conv_ring = a.conv_ring + (size_t)seg.sequence * a.conv_slots * h.channels;
 
     uint32_t lane = lane_id();
     int32_t wave = (int32_t)wave_id();
@@ -178,8 +186,13 @@ VM_KERNEL __launch_bounds__(GDN_BLOCK) void vm_gdn_step(const GdnStepArgs a) {
     bool active = col < a.v_dim;
     int32_t row_vecs = h.rows / GDN_VEC;
     size_t head_state = (size_t)a.k_dim * a.v_dim;
+    size_t layer_state = (size_t)a.v_heads * head_state;
     size_t first_row = (size_t)quarter * h.rows;
-    float* state = a.state + (size_t)h.head * head_state + first_row * a.v_dim + col;
+    float* state = a.state + (size_t)seg.sequence * layer_state + (size_t)h.head * head_state +
+                   first_row * a.v_dim + col;
+    float* snapshots = a.snapshots != nullptr && h.n_tokens <= VM_MAX_SNAPSHOTS
+                           ? a.snapshots + (size_t)seg.sequence * VM_MAX_SNAPSHOTS * layer_state
+                           : nullptr;
 
     float s[GDN_MAX_ROWS];
 #pragma unroll
@@ -201,6 +214,7 @@ VM_KERNEL __launch_bounds__(GDN_BLOCK) void vm_gdn_step(const GdnStepArgs a) {
 
         for (int32_t t = 0; t < tile.n; ++t) {
             int32_t token = t0 + t;
+            int32_t row = h.first + token;
             const float4* q = sh.q[t][quarter];
             const float4* k = sh.k[t][quarter];
             float decay = sh.decay[t];
@@ -236,8 +250,8 @@ VM_KERNEL __launch_bounds__(GDN_BLOCK) void vm_gdn_step(const GdnStepArgs a) {
             }
             o = gdn_quad_sum(o);
 
-            if (a.snapshots != nullptr && token < VM_MAX_SNAPSHOTS && active) {
-                float* snap = a.snapshots + ((size_t)token * a.v_heads + h.head) * head_state +
+            if (snapshots != nullptr && active) {
+                float* snap = snapshots + ((size_t)token * a.v_heads + h.head) * head_state +
                               first_row * a.v_dim + col;
 #pragma unroll
                 for (int32_t r = 0; r < GDN_MAX_ROWS; ++r) {
@@ -254,9 +268,9 @@ VM_KERNEL __launch_bounds__(GDN_BLOCK) void vm_gdn_step(const GdnStepArgs a) {
 #pragma unroll
             for (int32_t w = 0; w < GDN_WAVES; ++w) total += sh.sum_sq[buf][w];
             float inv = 1.0f / __builtin_sqrtf(total / (float)a.v_dim + a.rms_eps);
-            size_t out_base = (size_t)token * out_width + (size_t)h.head * a.v_dim;
+            size_t out_base = (size_t)row * out_width + (size_t)h.head * a.v_dim;
             if (active && quarter == 0) {
-                float z = a.proj[(size_t)token * a.proj_stride + h.channels + h.head * a.v_dim + col];
+                float z = a.proj[(size_t)row * a.proj_stride + h.channels + h.head * a.v_dim + col];
                 float y = o * inv * a.norm[col] * gdn_output_gate(a.gate, z);
                 a.out[out_base + col] = y;
                 sh.y[buf][col] = y;

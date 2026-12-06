@@ -8,7 +8,8 @@ mod common;
 
 use common::{check_within, logits_by_steps, prompt, CAPACITY, VOCAB};
 use missile_engine::gpu::Gpu;
-use missile_engine::hybrid::engine::{HeadInput, HybridEngine};
+use missile_engine::hybrid::buffers::Slots;
+use missile_engine::hybrid::engine::{HeadInput, HybridEngine, SegmentInput};
 use missile_engine::hybrid::generate::GpuGenerateOptions;
 use missile_gguf::GgufModel;
 use missile_model::qwen35::{MtpState, Qwen35Model, Qwen35Mtp};
@@ -53,6 +54,36 @@ fn prefill_steps_match_decode_steps() {
     check_within(&prefill, &decode, "T=30 against T=1", SAME_KERNELS_MEDIAN, SAME_KERNELS_WORST);
 }
 
+/// Two sequences in shared steps: a 16-token prompt chunk (tiled GEMM) next to a decode token,
+/// then verification-sized segments; each sequence gets the logits it gets alone with the same
+/// step sizes (only the GEMM/GEMV choice of the shared step differs).
+#[test]
+fn batched_sequences_match_each_sequence_alone() {
+    let Some(gguf) = open() else { return };
+    let all = prompt(40);
+    let ids = [&all[..20], &all[20..]];
+    // Tokens of each sequence per step.
+    const STEPS: [[usize; 2]; 4] = [[3, 0], [1, 16], [4, 3], [12, 1]];
+    let mut engine = HybridEngine::load_with(&gguf, vec![Gpu::emulated(0)], Slots { sequences: 2, capacity: CAPACITY }, None).expect("engine");
+    let mut got = vec![Vec::new(); 2];
+    let mut fed = [0; 2];
+    for counts in STEPS {
+        let segments: Vec<SegmentInput> =
+            (0..2).rev().filter(|&s| counts[s] > 0).map(|s| SegmentInput { sequence: s, tokens: &ids[s][fed[s]..fed[s] + counts[s]] }).collect();
+        engine.step(&segments, false).expect("step");
+        let logits = engine.logits().expect("logits");
+        for seg in &segments {
+            got[seg.sequence].extend_from_slice(&logits[engine.rows(seg.sequence).expect("rows")]);
+            fed[seg.sequence] += seg.tokens.len();
+        }
+    }
+    for (s, seq_ids) in ids.iter().enumerate() {
+        let steps: Vec<usize> = STEPS.iter().map(|c| c[s]).filter(|&n| n > 0).collect();
+        let alone = logits_by_steps(&gguf, seq_ids, &steps);
+        check_within(&got[s], &alone, &format!("sequence {s} batched against alone"), SAME_KERNELS_MEDIAN, SAME_KERNELS_WORST);
+    }
+}
+
 #[test]
 fn rollback_replays_like_a_clean_run() {
     let Some(gguf) = open() else { return };
@@ -63,7 +94,7 @@ fn rollback_replays_like_a_clean_run() {
     let mut step = ids[6..10].to_vec();
     step[2] = (step[2] + 1) % VOCAB;
     engine.forward(&step, true).expect("verify");
-    engine.rollback(&step, 2).expect("rollback");
+    engine.rollback(0, 2).expect("rollback");
     engine.forward(&ids[8..12], false).expect("resume");
     check_within(&engine.logits().expect("logits"), &clean[8..12], "after rollback", SAME_KERNELS_MEDIAN, SAME_KERNELS_WORST);
 }

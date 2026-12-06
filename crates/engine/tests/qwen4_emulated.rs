@@ -88,7 +88,7 @@ fn rollback_replays_like_a_clean_run() {
     step[2] = (step[2] + 1) % VOCAB;
     engine.forward(&step, true).expect("verify");
     check(&engine.logits().expect("logits")[..2], &want[6..8], "verify step");
-    engine.rollback(&step, 2).expect("rollback");
+    engine.rollback(0, 2).expect("rollback");
     engine.forward(&ids[8..12], false).expect("resume");
     check(&engine.logits().expect("logits"), &want[8..12], "after rollback");
 }
@@ -158,7 +158,7 @@ fn rollback_over_right_tokens_is_neutral() {
     let mut engine = HybridEngine::load(&gguf, vec![Gpu::emulated(0)], CAPACITY).expect("engine");
     engine.forward(&ids[..6], false).expect("prefill");
     engine.forward(&ids[6..10], true).expect("verify");
-    engine.rollback(&ids[6..10], 2).expect("rollback");
+    engine.rollback(0, 2).expect("rollback");
     engine.forward(&ids[8..12], false).expect("resume");
     check(&engine.logits().expect("logits"), &want[8..12], "after neutral rollback");
 }

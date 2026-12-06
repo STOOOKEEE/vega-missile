@@ -44,9 +44,12 @@ impl Rng {
     }
 }
 
-pub fn step_info(n_tokens: usize, pos0: i32, seq: u32) -> StepInfo {
+/// A one-sequence step of `n_tokens` tokens (id 0) from position `pos0`, cross-device counter
+/// `epoch`.
+pub fn step_info(n_tokens: usize, pos0: i32, epoch: u32) -> StepInfo {
     assert!(n_tokens <= MAX_T);
-    StepInfo { n_tokens: n_tokens as i32, pos0, slot0: pos0, seq, tokens: [0; MAX_T] }
+    let pos0 = usize::try_from(pos0).expect("position");
+    StepInfo { epoch, ..StepInfo::single(&vec![0; n_tokens], pos0, pos0).expect("step") }
 }
 
 /// Host copy of an A8 tensor `[rows][n]`.

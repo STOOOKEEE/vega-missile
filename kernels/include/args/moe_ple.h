@@ -76,7 +76,7 @@ struct PleMixArgs {
     const float* norm_query;  // [hc·E]
     const float* norm_conv;   // [hc·E]
     const float* conv;        // [hc·E][PLE_CONV_TAPS]
-    float* ring;              // [PLE_RING_ROWS][hc·E] normalised gated rows, slot = pos % rows
+    float* ring;              // [seqs][PLE_RING_ROWS][hc·E] normalised gated rows, slot = pos % rows
     int32_t n_embd;
     int32_t hc;
     int32_t kv_stride;
@@ -90,7 +90,7 @@ static_assert(sizeof(PleMixArgs) == 80, "PleMixArgs layout");
 // Grid = link.blocks (= number of flags); block b owns a contiguous slice of the n columns.
 #define ALLREDUCE2_BLOCK 256
 
-// Exchange buffers of one card. The epoch of a call is step->seq · epoch_stride +
+// Exchange buffers of one card. The epoch of a call is step->epoch · epoch_stride +
 // epoch_offset (strictly increasing along each card's stream, so every call site may share
 // the same buffers); the receive buffer used is the epoch's parity.
 struct AllReduce2Link {

@@ -2,23 +2,21 @@
 //! sequences themselves are in `blocks.rs`.
 
 use anyhow::{ensure, Context, Result};
-use missile_kernels::args::core::{EmbedArgs, GroupNormQuantArgs, HcInjectArgs, StepInfo, GEMV_MAX_T, MAX_SNAPSHOTS, MAX_T, TOPK_MAX_K};
+use missile_kernels::args::core::{EmbedArgs, GroupNormQuantArgs, HcInjectArgs, StepInfo, MAX_T, TOPK_MAX_K};
 use missile_model::rope::Rope;
 
-use super::blocks::{Act, Ctx};
-use super::buffers::{ple_ring, Activations, Dims, LayerMemory};
+use super::blocks::Act;
+use super::buffers::{ple_ring, Activations, Dims, LayerMemory, Slots};
 use super::exchange::Exchange;
 use super::mtp::MtpParts;
 use super::recurrence::{DevRecurrence, RecurrenceMats};
+use super::step::DevStep;
 use super::upload::{DevMtp, DevRead, DevWeights};
 use super::weights::{MtpMats, ShardWeights};
 use crate::arch::ArchDims;
-use crate::device::{DevBytes, DevF32, DevMat};
+use crate::device::{DevF32, DevMat};
 use crate::gpu::Gpu;
 use crate::placement::Shard;
-
-/// `GEMV_MAX_T`-token views of a step (F16/F32 projections of long steps).
-const GEMV_CHUNKS: usize = MAX_T / GEMV_MAX_T;
 
 /// Which vocabulary projection ends a step: the trunk's (full vocabulary) or the MTP draft's
 /// (the first `draft_vocab` ids only).
@@ -26,6 +24,17 @@ const GEMV_CHUNKS: usize = MAX_T / GEMV_MAX_T;
 pub enum Head {
     Full,
     Draft,
+}
+
+/// Where one MTP head row reads its input `h` from.
+#[derive(Debug, Clone, Copy)]
+pub enum MtpSource {
+    /// The saved input of a sequence (its last verified trunk position).
+    Saved(usize),
+    /// Row `i` of the last trunk step.
+    Trunk(usize),
+    /// Row `i` of the head's previous call (chained drafts).
+    Head(usize),
 }
 
 pub struct ShardRunner {
@@ -37,26 +46,30 @@ pub struct ShardRunner {
     pub(super) a: Activations,
     mem: Vec<LayerMemory>,
     pub(super) ple_ring: Option<DevF32>,
-    step: DevBytes,
-    chunks: DevBytes,
+    step: DevStep,
     pub(super) rope: DevF32,
     pub(super) exchange: Option<Exchange>,
     mtp: Option<MtpParts>,
     recurrence: Option<DevRecurrence>,
+    /// Zeros copied over a sequence's state when it starts.
+    zeros: DevF32,
 }
 
 impl ShardRunner {
-    pub fn new(gpu: Gpu, arch: &ArchDims, weights: &ShardWeights, capacity: usize) -> Result<Self> {
+    pub fn new(gpu: Gpu, arch: &ArchDims, weights: &ShardWeights, slots: Slots) -> Result<Self> {
         let w = DevWeights::upload(&gpu, weights)?;
-        let d = Dims::new(arch, &w, capacity);
+        let d = Dims::new(arch, &w, slots);
         let local_heads = arch.n_head / weights.shard.world;
         let a = Activations::new(&gpu, arch, &d, local_heads)?;
-        let mem = w.layers.iter().map(|l| LayerMemory::new(&gpu, arch, &l.mixer, capacity)).collect::<Result<_>>()?;
+        let mem: Vec<LayerMemory> = w.layers.iter().map(|l| LayerMemory::new(&gpu, arch, &l.mixer, slots)).collect::<Result<_>>()?;
+        let ring = ple_ring(&gpu, arch, slots.sequences)?;
+        let ring_bytes = ring.as_ref().map_or(0, |r| r.len() / slots.sequences * size_of::<f32>());
+        let zero_bytes = mem.iter().map(|m| m.cleared_bytes(slots.sequences)).fold(ring_bytes, usize::max);
         let rope = DevF32::upload(&gpu, Rope::new(arch.rope_dim, arch.rope_theta).inv_freq())?;
         Ok(Self {
-            ple_ring: ple_ring(&gpu, arch)?,
-            step: DevBytes::zeros(&gpu, size_of::<StepInfo>())?,
-            chunks: DevBytes::zeros(&gpu, GEMV_CHUNKS * size_of::<StepInfo>())?,
+            ple_ring: ring,
+            step: DevStep::new(&gpu)?,
+            zeros: DevF32::zeros(&gpu, zero_bytes.div_ceil(size_of::<f32>()))?,
             shard: weights.shard,
             cfg: arch.clone(),
             gpu,
@@ -72,20 +85,29 @@ impl ShardRunner {
     }
 
     /// Uploads the bridges of a recurrent-depth core and allocates the extra passes' memory.
-    pub fn attach_loop(&mut self, mats: &RecurrenceMats, capacity: usize) -> Result<()> {
-        self.recurrence = Some(DevRecurrence::new(&self.gpu, mats, &self.cfg, &self.w.layers, capacity)?);
+    pub fn attach_loop(&mut self, mats: &RecurrenceMats) -> Result<()> {
+        let rec = DevRecurrence::new(&self.gpu, mats, &self.cfg, &self.w.layers, self.slots())?;
+        let extra = rec.memory.iter().flatten().map(|m| m.cleared_bytes(self.d.sequences)).max().unwrap_or(0);
+        ensure!(extra <= self.zeros.len() * size_of::<f32>(), "extra-pass state larger than the trunk's");
+        self.recurrence = Some(rec);
         Ok(())
     }
 
-    /// Forgets the sequence on this device (trunk, extra passes, MTP head, n-gram history).
-    pub fn reset(&mut self) -> Result<()> {
+    fn slots(&self) -> Slots {
+        Slots { sequences: self.d.sequences, capacity: self.d.capacity }
+    }
+
+    /// Forgets sequence `seq` on this device (trunk, extra passes, MTP head, n-gram history).
+    pub fn reset_sequence(&mut self, seq: usize) -> Result<()> {
+        let sequences = self.d.sequences;
         let extra = self.recurrence.iter_mut().flat_map(|r| r.memory.iter_mut().flatten());
         let head = self.mtp.iter_mut().map(|m| &mut m.mem);
         for mem in self.mem.iter_mut().chain(extra).chain(head) {
-            mem.clear(&self.gpu)?;
+            mem.clear(&self.gpu, seq, sequences, self.zeros.buffer())?;
         }
         if let Some(ring) = &mut self.ple_ring {
-            self.gpu.zero(ring.buffer_mut())?;
+            let bytes = ring.len() / sequences * size_of::<f32>();
+            self.gpu.copy_region(ring.buffer_mut(), seq * bytes, self.zeros.buffer(), 0, bytes)?;
         }
         Ok(())
     }
@@ -97,18 +119,27 @@ impl ShardRunner {
     }
 
     /// Uploads the MTP head (same tensor-parallel split as the trunk).
-    pub fn attach_mtp(&mut self, w: &MtpMats, capacity: usize) -> Result<()> {
+    pub fn attach_mtp(&mut self, w: &MtpMats) -> Result<()> {
         let dev = DevMtp::upload(&self.gpu, w)?;
-        self.mtp = Some(MtpParts::new(&self.gpu, &self.cfg, dev, capacity)?);
+        self.mtp = Some(MtpParts::new(&self.gpu, &self.cfg, dev, self.slots())?);
         Ok(())
     }
 
-    /// Writes the head's step (one token) and its stream-row view.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    fn mtp(&self) -> Result<&MtpParts> {
+        self.mtp.as_ref().context("no MTP head attached")
+    }
+
+    /// Writes the head's step (one token per sequence) and its stream-row view.
     pub fn upload_mtp_step(&mut self, info: &StepInfo) -> Result<()> {
+        let hc = self.d.hc as i32;
         let m = self.mtp.as_mut().context("no MTP head attached")?;
-        m.step.write(&self.gpu, step_bytes(std::slice::from_ref(info)))?;
-        let rows = StepInfo { n_tokens: info.n_tokens * self.d.hc as i32, ..*info };
-        m.rows_step.write(&self.gpu, step_bytes(std::slice::from_ref(&rows)))
+        m.step.write(&self.gpu, info)?;
+        let rows = StepInfo { n_tokens: info.n_tokens * hc, n_segments: 0, ..*info };
+        m.rows_step.write(&self.gpu, &rows)
     }
 
     /// What the MTP head reads as `h`, `hc·E` floats per token: the residual streams with the
@@ -120,45 +151,44 @@ impl ShardRunner {
         }
     }
 
-    /// Address of the MTP input after token `i` of the last trunk step.
-    pub fn trunk_mtp_input(&self, i: usize) -> *const f32 {
-        let rows = Self::mtp_input(&self.w.head_read, &self.a.r, &self.a.normed);
-        // SAFETY: `i < MAX_T` rows of `hc·E` floats are allocated.
-        unsafe { rows.ptr().add(i * self.d.hc_width) }
+    /// Copies the input row of each head row `i` into `h_in[i]`.
+    pub fn gather_mtp_inputs(&mut self, sources: &[MtpSource]) -> Result<()> {
+        let bytes = self.d.hc_width * size_of::<f32>();
+        let trunk = Self::mtp_input(&self.w.head_read, &self.a.r, &self.a.normed);
+        let m = self.mtp.as_mut().context("no MTP head attached")?;
+        let head = Self::mtp_input(&self.w.head_read, &m.r, &m.normed);
+        // The previous call's outputs are read before this call overwrites them.
+        for (i, source) in sources.iter().enumerate() {
+            let (src, row) = match *source {
+                MtpSource::Saved(seq) => (m.h_prev.buffer(), seq),
+                MtpSource::Trunk(row) => (trunk.buffer(), row),
+                MtpSource::Head(row) => (head.buffer(), row),
+            };
+            self.gpu.copy_region(m.h_in.buffer_mut(), i * bytes, src, row * bytes, bytes)?;
+        }
+        Ok(())
     }
 
-    /// Address of the saved MTP input of the last verified trunk position.
-    pub fn saved_mtp_input(&self) -> Result<*const f32> {
-        Ok(self.mtp.as_ref().context("no MTP head attached")?.h_prev.ptr())
-    }
-
-    /// Address of the MTP head's own output (the `h` of the next draft step).
-    pub fn head_mtp_input(&self) -> Result<*const f32> {
-        let m = self.mtp.as_ref().context("no MTP head attached")?;
-        Ok(Self::mtp_input(&self.w.head_read, &m.r, &m.normed).ptr())
-    }
-
-    /// Keeps the MTP input after token `i` of the last trunk step for the next head call.
-    pub fn save_mtp_input(&mut self, i: usize) -> Result<()> {
+    /// Keeps row `row` of the last trunk step as the saved MTP input of sequence `seq`.
+    pub fn save_mtp_input(&mut self, seq: usize, row: usize) -> Result<()> {
         let bytes = self.d.hc_width * size_of::<f32>();
         let rows = Self::mtp_input(&self.w.head_read, &self.a.r, &self.a.normed);
         let m = self.mtp.as_mut().context("no MTP head attached")?;
-        self.gpu.copy_region(m.h_prev.buffer_mut(), 0, rows.buffer(), i * bytes, bytes)
+        self.gpu.copy_region(m.h_prev.buffer_mut(), seq * bytes, rows.buffer(), row * bytes, bytes)
     }
 
-    /// Queues one MTP head step: the token of the head step with the input `h`, then the head's
-    /// block, its head read and the draft vocabulary projection.
-    pub fn enqueue_mtp(&self, h: *const f32) -> Result<()> {
-        let m = self.mtp.as_ref().context("no MTP head attached")?;
+    /// Queues one MTP head step of `b` tokens (one per sequence): their embeddings with the
+    /// gathered inputs `h`, then the head's block, its head read and the draft projection.
+    pub fn enqueue_mtp(&self, b: usize) -> Result<()> {
+        let m = self.mtp()?;
         let (e, hc) = (self.d.n_embd as i32, self.d.hc as i32);
-        let step = m.step.addr() as *const StepInfo;
-        let cx = Ctx { step, chunks: std::ptr::null(), r: m.r.ptr(), t: 1 };
-        let rows = Ctx { step: m.rows_step.addr() as *const StepInfo, chunks: std::ptr::null(), r: m.r.ptr(), t: self.d.hc };
-        let eps = self.cfg.rms_eps;
+        let cx = m.step.ctx(m.r.ptr(), b);
+        let rows = m.rows_step.ctx(m.r.ptr(), b * self.d.hc);
+        let (step, eps) = (cx.step, self.cfg.rms_eps);
         self.gpu.run(&EmbedArgs { table: self.w.embed.mat(), r: m.e.ptr(), step, hc: 1, n_embd: e }, cx.t)?;
         let e_norm = GroupNormQuantArgs { x: m.e.ptr(), gain: m.w.enorm.ptr(), xn: m.e_n.ptr(), xq: m.e_q.view(), step, groups: 1, group_size: e, eps, pad: 0 };
         self.gpu.run(&e_norm, cx.t)?;
-        let h_norm = GroupNormQuantArgs { x: h, gain: m.w.hnorm.ptr(), xn: m.h_n.ptr(), xq: m.h_q.view(), step, groups: hc, group_size: e, eps, pad: 0 };
+        let h_norm = GroupNormQuantArgs { x: m.h_in.ptr(), gain: m.w.hnorm.ptr(), xn: m.h_n.ptr(), xq: m.h_q.view(), step, groups: hc, group_size: e, eps, pad: 0 };
         self.gpu.run(&h_norm, cx.t)?;
         self.project(rows, &m.w.h_proj.mat(), Act { q: m.h_q.view(), f: m.h_n.ptr() }, m.r.ptr(), 0, self.d.n_embd)?;
         self.project(cx, &m.w.e_proj.mat(), Act { q: m.e_q.view(), f: m.e_n.ptr() }, m.ye.ptr(), 0, self.d.n_embd)?;
@@ -194,30 +224,23 @@ impl ShardRunner {
         self.shard.rank * self.head_rows(head)
     }
 
-    /// Writes the step description, its `GEMV_MAX_T`-token views and, on the PLE layer, the
-    /// host-gathered n-gram rows.
+    /// Writes the step description and, on the PLE layer, the host-gathered n-gram rows.
     pub fn upload_step(&mut self, info: &StepInfo, ple_rows: Option<&[f32]>) -> Result<()> {
-        self.step.write(&self.gpu, step_bytes(std::slice::from_ref(info)))?;
-        let n = info.n_tokens as usize;
-        if n > GEMV_MAX_T {
-            let chunks: Vec<StepInfo> =
-                (0..GEMV_CHUNKS).map(|c| StepInfo { n_tokens: n.saturating_sub(c * GEMV_MAX_T).min(GEMV_MAX_T) as i32, ..*info }).collect();
-            self.chunks.write(&self.gpu, step_bytes(&chunks))?;
-        }
+        self.step.write(&self.gpu, info)?;
         if let Some(rows) = ple_rows {
             self.a.emb.write(&self.gpu, rows)?;
         }
         Ok(())
     }
 
-    /// Queues the whole step for `t` tokens; `snapshots` keeps the GDN state after each token
-    /// (at most `MAX_SNAPSHOTS` tokens).
+    /// Queues the whole step for `t` tokens; `snapshots` keeps the GDN state after each token of
+    /// the segments of at most `MAX_SNAPSHOTS` tokens.
     pub fn enqueue(&self, t: usize, snapshots: bool) -> Result<()> {
         ensure!((1..=MAX_T).contains(&t), "step of {t} tokens");
-        let cx = Ctx { step: self.step.addr() as *const StepInfo, chunks: self.chunks.addr() as *const StepInfo, r: self.a.r.ptr(), t };
+        let cx = self.step.ctx(self.a.r.ptr(), t);
         let args = EmbedArgs { table: self.w.embed.mat(), r: cx.r, step: cx.step, hc: self.d.hc as i32, n_embd: self.d.n_embd as i32 };
         self.gpu.run(&args, t)?;
-        let (mut sum_call, snapshots) = (0, snapshots && t > 1);
+        let mut sum_call = 0;
         match &self.recurrence {
             None => self.layers(cx, 0..self.cfg.n_layer, snapshots, &mut sum_call)?,
             Some(rec) => {
@@ -234,7 +257,7 @@ impl ShardRunner {
     }
 
     /// The trunk layers `range` with their own memory.
-    fn layers(&self, cx: Ctx, range: std::ops::Range<usize>, snapshots: bool, sum_call: &mut usize) -> Result<()> {
+    fn layers(&self, cx: super::blocks::Ctx, range: std::ops::Range<usize>, snapshots: bool, sum_call: &mut usize) -> Result<()> {
         for l in range {
             self.layer(cx, &self.w.layers[l], &self.mem[l], snapshots, sum_call)?;
         }
@@ -258,21 +281,23 @@ impl ShardRunner {
         Ok(ids.chunks(TOPK_MAX_K).zip(values.chunks(TOPK_MAX_K)).map(|(i, v)| i.iter().copied().zip(v.iter().copied()).collect()).collect())
     }
 
-    /// Restores every GDN state to the one after token `keep - 1` of the last step.
-    pub fn restore_snapshots(&mut self, keep: usize) -> Result<()> {
-        ensure!((1..=MAX_SNAPSHOTS).contains(&keep), "no snapshot after token {keep}");
+    /// Restores every GDN state of sequence `seq` to the one after token `keep - 1` of its
+    /// segment in the last step.
+    pub fn restore_snapshots(&mut self, seq: usize, keep: usize) -> Result<()> {
+        let sequences = self.d.sequences;
         let extra = self.recurrence.iter_mut().flat_map(|r| r.memory.iter_mut().flatten());
         for mem in self.mem.iter_mut().chain(extra) {
-            if let LayerMemory::Linear { state, snapshots, .. } = mem {
-                let bytes = state.len() * size_of::<f32>();
-                self.gpu.copy_region(state.buffer_mut(), 0, snapshots.buffer(), (keep - 1) * bytes, bytes)?;
-            }
+            mem.restore(&self.gpu, seq, sequences, keep)?;
         }
         Ok(())
     }
-}
 
-fn step_bytes(infos: &[StepInfo]) -> &[u8] {
-    // SAFETY: StepInfo is a plain #[repr(C)] struct of 32-bit integers without padding.
-    unsafe { std::slice::from_raw_parts(infos.as_ptr().cast::<u8>(), std::mem::size_of_val(infos)) }
+    /// Bytes of the per-sequence memory of this device (states, caches, rings) for every
+    /// sequence.
+    pub fn sequence_bytes(&self) -> usize {
+        let extra = self.recurrence.iter().flat_map(|r| r.memory.iter().flatten());
+        let head = self.mtp.iter().map(|m| &m.mem);
+        let memory: usize = self.mem.iter().chain(extra).chain(head).map(LayerMemory::bytes).sum();
+        memory + self.ple_ring.as_ref().map_or(0, |r| r.len() * size_of::<f32>())
+    }
 }
