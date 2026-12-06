@@ -173,3 +173,13 @@ Les entrées précédentes de ce journal gardent l'ancien nom (`opti`).
 - Sur GPU (à faire) : garder le slot du batching à la fin d'une requête au lieu de le vider, puis copier les états en RAM.
 
 **Bugs & fix.** Lors de la fusion avec le batching, le générateur GPU renvoie `cached_tokens: 0` et `--prefix-cache-mib` n'est accepté qu'avec `--cpu`, pour ne pas laisser croire que le cache marche sur GPU.
+
+## 2026-12-06 — Annuler une requête dès que le client part
+
+**Quoi.** `GenerationRequest.cancel` (`CancelFlag`, drapeau partagé). Le serveur le lève dès que la connexion se ferme (tâche qui attend `closed()` sur le canal de la réponse). La boucle du moteur GPU le vérifie à chaque pas, pour les requêtes en file comme en cours, et répond « annulée » ; la référence CPU le vérifie avant chaque token de prompt.
+
+**Pourquoi.** L'annulation passait seulement par le rappel `on_token`, donc au premier token : un client parti pendant la lecture d'un long prompt (Hermes envoie 15-20K tokens) laissait le prefill aller au bout, avec sa place et son quota par clé.
+
+**Cheminement.** Un drapeau dans la requête plutôt qu'un second rappel : la boucle du moteur tourne sur un autre thread et doit pouvoir le lire sans appeler le client. Une requête annulée pendant son prompt n'est pas mise en cache (état à moitié lu).
+
+**Bugs & fix.** Trouvé pendant l'essai réel de `missile serve` sur le moteur émulé : après avoir coupé 4 clients, le serveur refusait les suivants (« au plus 4 requêtes par clé ») tant que leurs prompts n'étaient pas lus. Test HTTP de non-régression : il échoue sans la correction (aucune annulation en 5 s) et passe avec.

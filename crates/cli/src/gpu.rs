@@ -14,7 +14,7 @@ use missile_engine::hybrid::buffers::Slots;
 use missile_engine::hybrid::engine::HybridEngine;
 use missile_engine::hybrid::generate::GpuGenerateOptions;
 use missile_gguf::GgufModel;
-use missile_model::generate::{GenerationRequest, GenerationStats, Generator, LOCAL_CACHE_SCOPE};
+use missile_model::generate::{CancelFlag, GenerationRequest, GenerationStats, Generator, LOCAL_CACHE_SCOPE};
 use missile_model::qwen4::loop_adapter::LoopAdapter;
 use missile_model::sampling::SamplingParams;
 use missile_tokenizer::Tokenizer;
@@ -242,6 +242,7 @@ fn bench_client(generator: &dyn Generator, args: &BenchArgs, vocab: u32, variant
         seed: 0,
         stop: Vec::new(),
         cache_scope: LOCAL_CACHE_SCOPE.to_string(),
+        cancel: CancelFlag::default(),
     };
     let (mut tokens, mut first) = (0, None);
     generator.generate(&request, &mut |_| {

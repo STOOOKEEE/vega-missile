@@ -1,6 +1,6 @@
 //! `POST /v1/chat/completions` body → prompt tokens, sampling and output format.
 
-use missile_model::generate::GenerationRequest;
+use missile_model::generate::{CancelFlag, GenerationRequest};
 use missile_model::sampling::SamplingParams;
 use missile_tokenizer::Tokenizer;
 use serde::Deserialize;
@@ -89,6 +89,7 @@ pub fn prepare(body: &[u8], limits: &Limits, cache_scope: &str) -> Result<Prepar
         seed: request.seed.unwrap_or_else(fresh_u64),
         stop: limits.end_tokens.to_vec(),
         cache_scope: cache_scope.to_string(),
+        cancel: CancelFlag::default(),
     };
     let format = ReplyFormat {
         reasoning: effort != Effort::Off,

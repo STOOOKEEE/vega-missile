@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use missile_tokenizer::Tokenizer;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 
@@ -29,7 +30,11 @@ struct Server {
 impl Server {
     async fn start(delay: Duration, max_concurrent: usize, script: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         let tokenizer = byte_tokenizer();
-        let mock = Arc::new(MockGenerator::new(tokenizer.clone(), delay, script));
+        Self::start_with(MockGenerator::new(tokenizer.clone(), delay, script), tokenizer, max_concurrent).await
+    }
+
+    async fn start_with(mock: MockGenerator, tokenizer: Arc<Tokenizer>, max_concurrent: usize) -> Self {
+        let mock = Arc::new(mock);
         let key_file = std::env::temp_dir().join(format!("missile-keys-{}-{max_concurrent}-{}", std::process::id(), crate::serve::ids::fresh_u64()));
         std::fs::write(&key_file, format!("tester {KEY}\n")).unwrap();
         let auth = Auth::from_file(&key_file, max_concurrent).unwrap();
@@ -242,6 +247,19 @@ async fn a_disconnected_stream_cancels_its_generation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disconnected_request_cancels_its_generation() {
     let server = Server::start(SLOW, 4, |_| "x".repeat(200)).await;
+    let request = server.post(&json!({"messages": user("x")})).timeout(SLOW * 5).send();
+    assert!(request.await.unwrap_err().is_timeout());
+    server.wait_for_cancel().await;
+}
+
+/// The server raises the request's cancel flag as soon as the client leaves, so a request still
+/// reading its prompt stops without waiting for a first token.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_leaving_during_the_prompt_cancels_before_the_first_token() {
+    const LONG_PREFILL: Duration = Duration::from_secs(60);
+    let tokenizer = byte_tokenizer();
+    let mock = MockGenerator::new(tokenizer.clone(), SLOW, |_| "x".repeat(200)).with_prefill(LONG_PREFILL);
+    let server = Server::start_with(mock, tokenizer, 4).await;
     let request = server.post(&json!({"messages": user("x")})).timeout(SLOW * 5).send();
     assert!(request.await.unwrap_err().is_timeout());
     server.wait_for_cancel().await;

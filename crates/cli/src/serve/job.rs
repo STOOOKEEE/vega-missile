@@ -1,5 +1,6 @@
 //! One generation on a blocking thread, its output sent to the HTTP side through a channel.
-//! The client going away (receiver dropped) cancels the generation.
+//! The client going away (receiver dropped) cancels the generation at once, even while it waits
+//! for a slot or reads its prompt.
 
 use std::fmt;
 use std::sync::Arc;
@@ -61,6 +62,14 @@ pub struct Job {
 /// Starts `job` on tokio's blocking pool.
 pub fn spawn(job: Job) -> UnboundedReceiver<Update> {
     let (tx, rx) = unbounded_channel();
+    let cancel = job.request.cancel.clone();
+    let watched = tx.clone();
+    // Resolves when the HTTP side drops `rx`: the client left (or the reply is fully sent, when
+    // cancelling is a no-op).
+    tokio::spawn(async move {
+        watched.closed().await;
+        cancel.cancel();
+    });
     tokio::task::spawn_blocking(move || run(job, &tx));
     rx
 }

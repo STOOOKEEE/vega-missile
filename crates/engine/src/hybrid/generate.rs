@@ -8,7 +8,7 @@
 //! plain decoding with the same random draws.
 
 use anyhow::{bail, Result};
-use missile_model::generate::{GenerationRequest, GenerationStats, LOCAL_CACHE_SCOPE};
+use missile_model::generate::{CancelFlag, GenerationRequest, GenerationStats, LOCAL_CACHE_SCOPE};
 use missile_model::sampling::SamplingParams;
 
 use super::batch::{Batch, BatchOptions, DEFAULT_PREFILL_CHUNK};
@@ -45,6 +45,7 @@ impl HybridEngine<'_> {
             seed: opts.seed,
             stop: opts.stop.clone(),
             cache_scope: LOCAL_CACHE_SCOPE.to_string(),
+            cancel: CancelFlag::default(),
         };
         batch.admit(self, SLOT, request, Box::new(on_token))?;
         loop {

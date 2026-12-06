@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::sync::Mutex;
 
@@ -14,6 +14,8 @@ const USER_DEFINED: i32 = 4;
 const NORMAL: i32 = 1;
 pub const CONTROL_TOKENS: [&str; 3] = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"];
 const TAG_TOKENS: [&str; 4] = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
+/// How often a simulated prompt read checks the request's cancel flag.
+const PREFILL_POLL: Duration = Duration::from_millis(5);
 
 /// GPT-2's byte → printable character map (byte-level BPE token texts).
 fn byte_char(byte: u8) -> char {
@@ -48,6 +50,8 @@ pub struct MockGenerator {
     tokenizer: Arc<Tokenizer>,
     script: Box<dyn Fn(&str) -> String + Send + Sync>,
     delay: Duration,
+    /// Time before the first token (a prompt being read), during which the cancel flag is checked.
+    prefill: Duration,
     active: AtomicUsize,
     previous: Mutex<Vec<u32>>,
     pub max_active: AtomicUsize,
@@ -56,7 +60,33 @@ pub struct MockGenerator {
 
 impl MockGenerator {
     pub fn new(tokenizer: Arc<Tokenizer>, delay: Duration, script: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
-        Self { tokenizer, script: Box::new(script), delay, active: AtomicUsize::new(0), previous: Mutex::default(), max_active: AtomicUsize::new(0), cancelled: AtomicUsize::new(0) }
+        Self {
+            tokenizer,
+            script: Box::new(script),
+            delay,
+            prefill: Duration::ZERO,
+            active: AtomicUsize::new(0),
+            previous: Mutex::default(),
+            max_active: AtomicUsize::new(0),
+            cancelled: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn with_prefill(mut self, prefill: Duration) -> Self {
+        self.prefill = prefill;
+        self
+    }
+
+    /// Waits `prefill`; true if the request was cancelled meanwhile.
+    fn cancelled_during_prefill(&self, request: &GenerationRequest) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < self.prefill {
+            if request.cancel.is_cancelled() {
+                return true;
+            }
+            std::thread::sleep(PREFILL_POLL);
+        }
+        false
     }
 }
 
@@ -82,6 +112,10 @@ impl Generator for MockGenerator {
         *previous = [&request.prompt[..], &reply].concat();
         drop(previous);
         let outcome = |reason| Ok(GenerationOutcome { reason, cached_tokens });
+        if self.cancelled_during_prefill(request) {
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+            return outcome(FinishReason::Cancelled);
+        }
         for &token in &reply {
             std::thread::sleep(self.delay);
             if !on_token(token) {

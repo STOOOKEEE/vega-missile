@@ -47,7 +47,13 @@ where
             Some((len, snapshot)) => (snapshot.clone(), len),
             None => (Context::new(model), 0),
         };
-        prefill(model, None, &mut ctx, &prompt[cached_tokens..])?;
+        // Token by token, so that a request whose caller left stops before reading its whole prompt.
+        for token in &prompt[cached_tokens..] {
+            if request.cancel.is_cancelled() {
+                return Ok(GenerationOutcome { reason: FinishReason::Cancelled, cached_tokens });
+            }
+            prefill(model, None, &mut ctx, std::slice::from_ref(token))?;
+        }
         if let Some(cache) = cache.as_mut().filter(|_| cached_tokens < prompt.len()) {
             store(cache, scope, ctx.clone());
         }
@@ -61,7 +67,7 @@ where
         };
         let mut reason = FinishReason::Length;
         decode(model, None, &mut ctx, &opts, |token| {
-            if !on_token(token) {
+            if request.cancel.is_cancelled() || !on_token(token) {
                 reason = FinishReason::Cancelled;
                 return false;
             }
@@ -88,7 +94,7 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
-    use crate::generate::{Step, LOCAL_CACHE_SCOPE};
+    use crate::generate::{CancelFlag, Step, LOCAL_CACHE_SCOPE};
     use crate::sampling::SamplingParams;
 
     const VOCAB: usize = 8;
@@ -120,7 +126,15 @@ mod tests {
     }
 
     fn request(prompt: Vec<u32>, max_new: usize) -> GenerationRequest {
-        GenerationRequest { prompt, max_new, sampling: SamplingParams::GREEDY, seed: 0, stop: vec![3], cache_scope: LOCAL_CACHE_SCOPE.to_string() }
+        GenerationRequest {
+            prompt,
+            max_new,
+            sampling: SamplingParams::GREEDY,
+            seed: 0,
+            stop: vec![3],
+            cache_scope: LOCAL_CACHE_SCOPE.to_string(),
+            cancel: CancelFlag::default(),
+        }
     }
 
     fn run(generator: &SerialGenerator<Counter>, request: &GenerationRequest, cancel_after: usize) -> (Vec<u32>, GenerationOutcome) {
@@ -147,6 +161,18 @@ mod tests {
         assert_eq!(reason(&generator, 10, 2), (vec![1, 2], FinishReason::Cancelled));
         let (tokens, outcome) = run(&generator, &request(vec![2], 10), usize::MAX);
         assert_eq!((tokens, outcome.reason), (vec![3], FinishReason::Stop));
+    }
+
+    #[test]
+    fn a_cancelled_request_stops_before_reading_its_prompt() {
+        let generator = SerialGenerator::with_prefix_cache(Counter, BUDGET);
+        let cancelled = request(vec![5, 6], 4);
+        cancelled.cancel.cancel();
+        let (tokens, outcome) = run(&generator, &cancelled, usize::MAX);
+        assert_eq!((tokens, outcome.reason), (Vec::new(), FinishReason::Cancelled));
+        // Nothing half-read was cached: the same prompt is read again in full.
+        let (_, outcome) = run(&generator, &request(vec![5, 6], 4), usize::MAX);
+        assert_eq!(outcome.cached_tokens, 0);
     }
 
     #[test]

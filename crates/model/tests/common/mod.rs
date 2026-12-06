@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use missile_model::generate::{CausalModel, GenerationRequest, Generator, StateBytes, LOCAL_CACHE_SCOPE};
+use missile_model::generate::{CancelFlag, CausalModel, GenerationRequest, Generator, StateBytes, LOCAL_CACHE_SCOPE};
 use missile_model::sampling::SamplingParams;
 use missile_model::serial::SerialGenerator;
 
@@ -75,7 +75,7 @@ const TURN_NEW: usize = 7;
 const TURN2_EXTRA: usize = 5;
 
 fn generation_request(prompt: Vec<u32>) -> GenerationRequest {
-    GenerationRequest { prompt, max_new: TURN_NEW, sampling: RESUME_SAMPLING, seed: RESUME_SEED, stop: Vec::new(), cache_scope: LOCAL_CACHE_SCOPE.to_string() }
+    GenerationRequest { prompt, max_new: TURN_NEW, sampling: RESUME_SAMPLING, seed: RESUME_SEED, stop: Vec::new(), cache_scope: LOCAL_CACHE_SCOPE.to_string(), cancel: CancelFlag::default() }
 }
 
 fn run_generator(generator: &dyn Generator, request: &GenerationRequest) -> (Vec<u32>, usize) {

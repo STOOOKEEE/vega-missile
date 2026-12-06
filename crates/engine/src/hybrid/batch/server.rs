@@ -11,12 +11,10 @@
 //! ```
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
-use missile_model::generate::{FinishReason, GenerationOutcome, GenerationRequest, Generator};
+use missile_model::generate::{CancelFlag, FinishReason, GenerationOutcome, GenerationRequest, Generator};
 
 use super::{Batch, BatchOptions};
 use crate::hybrid::engine::HybridEngine;
@@ -28,17 +26,16 @@ enum Event {
     Failed(String),
 }
 
-/// A queued request with its event channel and its cancellation flag (set by the caller).
+/// A queued request with its event channel (its cancellation flag travels in the request).
 struct Submission {
     request: GenerationRequest,
     events: Sender<Event>,
-    cancelled: Arc<AtomicBool>,
 }
 
 /// A running request: where its end goes and whether its caller gave up.
 struct Running {
     events: Sender<Event>,
-    cancelled: Arc<AtomicBool>,
+    cancel: CancelFlag,
 }
 
 /// Handle given to the request threads (cheap to share; `Send + Sync`).
@@ -78,14 +75,13 @@ impl BatchGenerator {
             return Ok(FinishReason::Length);
         }
         let (events, received) = channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let submission = Submission { request: request.clone(), events, cancelled: Arc::clone(&cancelled) };
-        self.submit.send(submission).map_err(|_| anyhow!("the engine step loop has stopped"))?;
+        let cancel = request.cancel.clone();
+        self.submit.send(Submission { request: request.clone(), events }).map_err(|_| anyhow!("the engine step loop has stopped"))?;
         for event in received {
             match event {
                 Event::Token(token) => {
                     if !on_token(token) {
-                        cancelled.store(true, Ordering::Relaxed);
+                        cancel.cancel();
                         return Ok(FinishReason::Cancelled);
                     }
                 }
@@ -135,13 +131,20 @@ impl StepLoop<'_> {
         true
     }
 
-    /// Forgets queued requests and frees the slots of running ones whose caller gave up.
+    /// Ends queued and running requests whose caller gave up (callback or cancel flag), freeing
+    /// their slots, and tells a caller still waiting (cancelled from outside) that it is over.
     fn drop_cancelled(&mut self) {
-        self.queue.retain(|s| !s.cancelled.load(Ordering::Relaxed));
+        self.queue.retain(|s| {
+            let cancelled = s.request.cancel.is_cancelled();
+            if cancelled {
+                send(&s.events, Event::Done(FinishReason::Cancelled));
+            }
+            !cancelled
+        });
         for slot in 0..self.running.len() {
-            if self.running[slot].as_ref().is_some_and(|r| r.cancelled.load(Ordering::Relaxed)) {
-                self.running[slot] = None;
+            if let Some(running) = self.running[slot].take_if(|r| r.cancel.is_cancelled()) {
                 self.batch.cancel(slot);
+                send(&running.events, Event::Done(FinishReason::Cancelled));
             }
         }
     }
@@ -151,10 +154,11 @@ impl StepLoop<'_> {
         while let Some(slot) = self.batch.free_slot() {
             let Some(s) = self.queue.pop_front() else { return };
             let tokens = s.events.clone();
-            let cancelled = Arc::clone(&s.cancelled);
-            let sink = Box::new(move |token| !cancelled.load(Ordering::Relaxed) && tokens.send(Event::Token(token)).is_ok());
+            let cancel = s.request.cancel.clone();
+            let sink_cancel = cancel.clone();
+            let sink = Box::new(move |token| !sink_cancel.is_cancelled() && tokens.send(Event::Token(token)).is_ok());
             match self.batch.admit(&mut self.engine, slot, s.request, sink) {
-                Ok(()) => self.running[slot] = Some(Running { events: s.events, cancelled: s.cancelled }),
+                Ok(()) => self.running[slot] = Some(Running { events: s.events, cancel }),
                 Err(e) => send(&s.events, Event::Failed(format!("{e:#}"))),
             }
         }

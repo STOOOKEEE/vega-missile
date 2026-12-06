@@ -5,6 +5,9 @@
 //! On the CPU the trunk checks drafts one by one and stops at the first miss, so it never has
 //! to roll back; drafters only ever learn trunk-verified tokens through `observe`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use anyhow::{bail, ensure, Result};
 
 use crate::lookup::PromptLookup;
@@ -109,6 +112,21 @@ pub struct GenerateOptions {
 /// Cache scope for callers without an identity of their own (CLI, `--no-auth` server).
 pub const LOCAL_CACHE_SCOPE: &str = "local";
 
+/// Lets the caller stop a request from outside, even while it waits for the model or reads its
+/// prompt (the server sets it when the client disconnects). Clones share the flag.
+#[derive(Debug, Clone, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// One generation request, as a server hands it to a [`Generator`].
 #[derive(Debug, Clone)]
 pub struct GenerationRequest {
@@ -121,6 +139,8 @@ pub struct GenerationRequest {
     /// Cached prefixes are reused only between requests of the same scope (the server uses the
     /// API key name), so one caller's timing never reveals what another one sent.
     pub cache_scope: String,
+    /// Checked between steps: once set, the request ends as [`FinishReason::Cancelled`].
+    pub cancel: CancelFlag,
 }
 
 /// Why a generation ended.
@@ -130,7 +150,7 @@ pub enum FinishReason {
     Stop,
     /// `max_new` tokens were produced.
     Length,
-    /// The caller's callback returned false.
+    /// The caller's callback returned false, or its [`CancelFlag`] was set.
     Cancelled,
 }
 

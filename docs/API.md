@@ -124,6 +124,6 @@ La réponse donne `usage.prompt_tokens_details.cached_tokens` : les tokens du pr
 
 Erreurs au format OpenAI `{"error": {"message", "type", "param", "code"}}` : `400` requête invalide, `401` clé absente ou fausse, `429` trop de requêtes simultanées pour la clé, `500` échec de génération.
 
-- Un client qui se déconnecte annule sa génération.
+- Un client qui se déconnecte annule sa génération tout de suite, même s'il attend encore une place ou si son prompt est en cours de lecture.
 - Backend CPU : les requêtes passent l'une après l'autre (les autres attendent) ; il sert à vérifier, pas à la production.
 - Le prompt suit exactement le template Qwen4 officiel (`encoding_qwen4.py`, vérifié octet par octet par `scripts/make_chat_fixtures.py`). Le texte des messages est tokenisé sans tokens de contrôle : un message ne peut pas injecter `<|im_end|>` ou `<tool_call>`.

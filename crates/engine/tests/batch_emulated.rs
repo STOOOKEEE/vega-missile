@@ -18,7 +18,7 @@ use missile_engine::hybrid::buffers::Slots;
 use missile_engine::hybrid::engine::{HybridEngine, SegmentInput};
 use missile_engine::hybrid::generate::GpuGenerateOptions;
 use missile_gguf::GgufModel;
-use missile_model::generate::{FinishReason, GenerationRequest, Generator, LOCAL_CACHE_SCOPE};
+use missile_model::generate::{CancelFlag, FinishReason, GenerationRequest, Generator, LOCAL_CACHE_SCOPE};
 use missile_model::sampling::SamplingParams;
 
 /// Engine against itself with other step compositions: rounding only (see `qwen4_emulated.rs`).
@@ -43,7 +43,15 @@ fn engine(gguf: &GgufModel, devices: Vec<Gpu>, sequences: usize) -> HybridEngine
 }
 
 fn request(prompt: Vec<u32>, sampling: SamplingParams, seed: u64) -> GenerationRequest {
-    GenerationRequest { prompt, max_new: NEW_TOKENS, sampling, seed, stop: Vec::new(), cache_scope: LOCAL_CACHE_SCOPE.to_string() }
+    GenerationRequest {
+        prompt,
+        max_new: NEW_TOKENS,
+        sampling,
+        seed,
+        stop: Vec::new(),
+        cache_scope: LOCAL_CACHE_SCOPE.to_string(),
+        cancel: CancelFlag::default(),
+    }
 }
 
 fn greedy(prompt: Vec<u32>) -> GenerationRequest {
@@ -271,4 +279,35 @@ fn cancellation_frees_the_slot_for_a_queued_request() {
     });
     assert_eq!(cancelled, (FinishReason::Cancelled, CANCEL_AFTER));
     assert_eq!(served, (want, FinishReason::Length));
+}
+
+/// The cancel flag (set by the server when the client leaves) ends a request still in the queue
+/// without any token, and a running one at its next step; the slot then serves the next request.
+#[test]
+fn the_cancel_flag_ends_queued_and_running_requests() {
+    let Some(gguf) = open("tiny-qwen4-f32-v4k.gguf") else { return };
+    const LONG: usize = 40;
+    const CANCEL_AT: usize = 2;
+    serve(engine(&gguf, vec![Gpu::emulated(0)], 1), |g| {
+        let queued = greedy(tokens(8, 10));
+        queued.cancel.cancel();
+        assert_eq!(generate_all(&g, &queued), (Vec::new(), FinishReason::Cancelled));
+
+        let running = GenerationRequest { max_new: LONG, ..greedy(tokens(9, 8)) };
+        let flag = running.cancel.clone();
+        let mut seen = 0;
+        let outcome = g
+            .generate(&running, &mut |_| {
+                seen += 1;
+                if seen == CANCEL_AT {
+                    flag.cancel();
+                }
+                true
+            })
+            .expect("running request");
+        assert_eq!(outcome.reason, FinishReason::Cancelled);
+        assert!(seen < LONG, "the request kept running after its cancel flag ({seen} tokens)");
+
+        assert_eq!(generate_all(&g, &greedy(tokens(10, 6))).1, FinishReason::Length);
+    });
 }
