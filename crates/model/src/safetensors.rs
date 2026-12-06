@@ -11,6 +11,11 @@ const HEADER_LEN_BYTES: usize = 8;
 /// A BF16 value is the upper half of the f32 with the same bits.
 const BF16_SHIFT: u32 = 16;
 
+/// The f32 with the same value as the BF16 bits `b`.
+pub fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits(u32::from(b) << BF16_SHIFT)
+}
+
 struct Entry {
     dtype: String,
     shape: Vec<usize>,
@@ -58,7 +63,7 @@ impl SafeTensors {
         let count: usize = e.shape.iter().product();
         let values: Vec<f32> = match e.dtype.as_str() {
             "F32" => bytes.as_chunks::<{ size_of::<f32>() }>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
-            "BF16" => bytes.as_chunks::<{ size_of::<u16>() }>().0.iter().map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << BF16_SHIFT)).collect(),
+            "BF16" => bytes.as_chunks::<{ size_of::<u16>() }>().0.iter().map(|b| bf16_to_f32(u16::from_le_bytes(*b))).collect(),
             other => bail!("tensor {name}: dtype {other} not supported"),
         };
         ensure!(values.len() == count, "tensor {name}: {} values for shape {:?}", values.len(), e.shape);
@@ -69,6 +74,17 @@ impl SafeTensors {
     pub fn tensor_shaped(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
         let (values, got) = self.tensor(name)?;
         ensure!(got == shape, "tensor {name}: shape {got:?}, expected {shape:?}");
+        Ok(values)
+    }
+
+    /// The BF16 tensor `name` as raw bits, checked against `shape` (kept half-size in memory).
+    pub fn bf16_shaped(&self, name: &str, shape: &[usize]) -> Result<Vec<u16>> {
+        let e = self.entries.get(name).with_context(|| format!("missing tensor {name}"))?;
+        ensure!(e.dtype == "BF16", "tensor {name}: dtype {}, expected BF16", e.dtype);
+        ensure!(e.shape == shape, "tensor {name}: shape {:?}, expected {shape:?}", e.shape);
+        let bytes = &self.data[self.data_start + e.begin..self.data_start + e.end];
+        let values: Vec<u16> = bytes.as_chunks::<{ size_of::<u16>() }>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        ensure!(values.len() == shape.iter().product::<usize>(), "tensor {name}: {} values for shape {shape:?}", values.len());
         Ok(values)
     }
 }

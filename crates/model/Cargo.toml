@@ -8,4 +8,5 @@ license.workspace = true
 anyhow = { workspace = true }
 missile-gguf = { workspace = true }
 missile-quant = { workspace = true }
+rayon = { workspace = true }
 serde_json = { workspace = true }

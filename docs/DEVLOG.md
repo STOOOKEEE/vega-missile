@@ -196,3 +196,16 @@ Les entrées précédentes de ce journal gardent l'ancien nom (`opti`).
 - Fusion avec le cache de préfixe : en Prompt-Split, une requête lit tout son prompt (réponses précédentes comprises) en T=1, alors que la réponse a été générée en boucle. L'instantané de fin de génération n'est donc pas gardé (`CausalModel::reads_as_prompt`) ; on reprend à la fin du prompt précédent.
 
 **Bugs & fix.** Sans la règle ci-dessus, le tour 2 repris du cache donnait d'autres tokens qu'à froid (test `prefix_cache_resumes_a_prompt_split_loop_exactly`, échec vérifié puis correction). `Recurrence` devient `Send + Sync` pour que `serve --cpu` garde l'adaptateur pour toute la durée du processus.
+
+## 2026-12-06 — Drafter DFlash2 (référence CPU)
+
+**Quoi.** `crates/model/src/dflash/` : le drafter `RadixArk/Qwen4-35B-A3B-Dflash2` (5 couches à fenêtre glissante, contexte tiré de l'entrée de l'attention des couches 20/24/28/32/36 de la cible, bloc de 8 lignes, sélecteur de rang 256), qui propose 7 tokens en une passe. `Qwen4Model::step_with_taps` (`step` inchangé), lecture BF16 des safetensors, `missile generate --dflash DIR`. Mesures : RESEARCH §5.2.
+
+**Pourquoi.** Le MTP plafonne vers 2,7-2,8 tokens par passe ; DFlash2 en fait 6,89 sur du code (2,74 sur du texte), pour une passe qui coûte environ un quart de pas quel que soit le nombre de brouillons.
+
+**Cheminement.**
+- La branche SGLang du jour de sortie n'est pas publique : calcul reconstitué depuis le code SGLang publié et qwengine ; le très bon taux d'acceptation confirme la lecture des couches (sortie de la couche `id` = entrée de la couche `id + 1`).
+- Le vocabulaire réduit à 32K coûte plus cher qu'avec MTP (−18 % sur le code) : à garder seulement si la tête de sortie domine sur GPU.
+- Le nombre de brouillons doit suivre l'acceptation (7 sur du code, 2-3 sur du texte), comme le contrôleur de qwengine.
+
+**Bugs & fix.** Une modification de `safetensors.rs` est d'abord partie dans l'arbre principal (chemin relatif) ; reportée dans la branche et retirée de l'arbre principal, vérifié sans trace.

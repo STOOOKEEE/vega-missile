@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use missile_gguf::GgufModel;
+use missile_model::dflash::{DFlashDrafter, DFlashModel, TappedQwen4};
 use missile_model::generate::{generate, CausalModel, DraftHead, Drafter, GenerateOptions, GenerationStats, HybridDrafter, MtpDrafter};
 use missile_model::lookup::PromptLookup;
 use missile_model::qwen35::mtp::Qwen35Mtp;
@@ -42,9 +43,13 @@ pub struct GenerateArgs {
     /// Also drafts by prompt lookup (repeated n-grams), up to 7 tokens per round.
     #[arg(long)]
     lookup: bool,
-    /// MTP drafts only among the first N token ids (cheaper draft head on a GPU).
+    /// MTP or DFlash drafts only among the first N token ids (cheaper draft head on a GPU).
     #[arg(long)]
     draft_vocab: Option<usize>,
+    /// DFlash2 drafter directory (`config.json` + `model.safetensors`, Qwen4 only): drafts
+    /// `--draft` tokens per round (up to 7) in one pass, instead of the MTP head.
+    #[arg(long)]
+    dflash: Option<PathBuf>,
     /// Recurrent-depth adapter directory: Looped-Qwen4 (`loop_adapter_mlx.{json,safetensors}`) or
     /// Loop4-HC v3.0 (`loop4hc_*.{json,safetensors}`, mode in `loop4hc_runtime.json`).
     #[arg(long = "loop")]
@@ -65,32 +70,45 @@ pub fn run(args: &GenerateArgs) -> Result<()> {
     let gguf = crate::open_model(&args.model, &args.patches)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let mtp_file = args.mtp.as_ref().map(GgufModel::open).transpose()?;
+    ensure!(args.dflash.is_none() || (args.mtp.is_none() && args.loop_adapter.is_none()), "--dflash replaces --mtp and does not support --loop");
     match gguf.architecture()? {
         missile_model::qwen4::config::ARCH => {
             let model = Qwen4Model::load(&gguf)?;
             let head = mtp_file.as_ref().map(|f| Qwen4Mtp::load(f, &model)).transpose()?;
             let adapter = args.loop_adapter.as_ref().map(|dir| load_adapter(dir, model.cfg.rms_eps)).transpose()?;
+            let dflash = args.dflash.as_deref().map(DFlashModel::load).transpose()?;
             eprintln!("loaded in {:.1} s", load_start.elapsed().as_secs_f32());
-            match &adapter {
-                Some(adapter) => {
+            match (&adapter, &dflash) {
+                (Some(adapter), _) => {
                     eprintln!("looped: {}", adapter.describe());
-                    run_model(&LoopedQwen4::new(&model, adapter.as_ref())?, head.as_ref(), &tokenizer, args)
+                    run_model(&LoopedQwen4::new(&model, adapter.as_ref())?, mtp_drafter(head.as_ref(), args), &tokenizer, args)
                 }
-                None => run_model(&model, head.as_ref(), &tokenizer, args),
+                (None, Some(draft)) => {
+                    eprintln!("dflash: {} layers, block of {}, target taps {:?}", draft.cfg.n_layer, draft.cfg.block_size, draft.cfg.tap_layers());
+                    let target = TappedQwen4 { base: &model, taps: draft.cfg.tap_layers() };
+                    run_model(&target, Some(DFlashDrafter::new(draft).with_vocab_limit(args.draft_vocab)), &tokenizer, args)
+                }
+                (None, None) => run_model(&model, mtp_drafter(head.as_ref(), args), &tokenizer, args),
             }
         }
         missile_model::qwen35::config::ARCH => {
             ensure!(args.loop_adapter.is_none(), "--loop needs a Qwen4 model");
+            ensure!(args.dflash.is_none(), "--dflash needs a Qwen4 model");
             let model = Qwen35Model::load(&gguf)?;
             let head = mtp_file.as_ref().map(|f| Qwen35Mtp::load(f, &model)).transpose()?;
             eprintln!("loaded in {:.1} s", load_start.elapsed().as_secs_f32());
-            run_model(&model, head.as_ref(), &tokenizer, args)
+            run_model(&model, mtp_drafter(head.as_ref(), args), &tokenizer, args)
         }
         other => bail!("architecture {other} is not supported"),
     }
 }
 
-fn run_model<M: CausalModel, H: DraftHead<M>>(model: &M, head: Option<&H>, tokenizer: &Tokenizer, args: &GenerateArgs) -> Result<()> {
+fn mtp_drafter<'h, M: CausalModel, H: DraftHead<M>>(head: Option<&'h H>, args: &GenerateArgs) -> Option<MtpDrafter<'h, M, H>> {
+    head.map(|h| MtpDrafter::new(h).with_vocab_limit(args.draft_vocab))
+}
+
+/// Generates with `model_drafter` (MTP head or DFlash), behind prompt lookup with `--lookup`.
+fn run_model<M: CausalModel, D: Drafter<M>>(model: &M, model_drafter: Option<D>, tokenizer: &Tokenizer, args: &GenerateArgs) -> Result<()> {
     let text = if args.raw { args.prompt.clone() } else { chat::prompt(&args.prompt, args.effort) };
     let prompt = tokenizer.encode(&text, true);
     let stop = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tokenizer.token_id(s)).collect();
@@ -98,10 +116,12 @@ fn run_model<M: CausalModel, H: DraftHead<M>>(model: &M, head: Option<&H>, token
     let draft_len = if args.lookup { LOOKUP_MAX_DRAFTS } else { args.draft };
     let opts = GenerateOptions { max_new: args.max_tokens, sampling, seed: args.seed, draft_len, stop };
 
-    let mtp = || head.map(|h| MtpDrafter::new(h).with_vocab_limit(args.draft_vocab));
-    let mut hybrid = args.lookup.then(|| HybridDrafter { lookup: PromptLookup::new(LOOKUP_MIN_NGRAM, LOOKUP_MAX_NGRAM), mtp: mtp(), min_lookup: LOOKUP_MIN_NGRAM, mtp_len: args.draft });
-    let mut mtp_only = if args.lookup { None } else { mtp() };
-    let drafter: Option<&mut dyn Drafter<M>> = match (hybrid.as_mut(), mtp_only.as_mut()) {
+    let (mut hybrid, mut alone) = if args.lookup {
+        (Some(HybridDrafter { lookup: PromptLookup::new(LOOKUP_MIN_NGRAM, LOOKUP_MAX_NGRAM), mtp: model_drafter, min_lookup: LOOKUP_MIN_NGRAM, mtp_len: args.draft }), None)
+    } else {
+        (None, model_drafter)
+    };
+    let drafter: Option<&mut dyn Drafter<M>> = match (hybrid.as_mut(), alone.as_mut()) {
         (Some(h), _) => Some(h),
         (None, Some(m)) => Some(m),
         (None, None) => None,

@@ -1,5 +1,6 @@
 //! Model definitions and the f32 CPU reference forward passes (the oracle for GPU kernels).
 
+pub mod dflash;
 pub mod gdn;
 pub mod generate;
 pub mod lookup;

@@ -160,6 +160,21 @@ Modèle de coût sur MI50 (calculé) : vérifier `T` tokens lit les poids hors e
 
 On perd ~5 % de tokens par passe, mais la projection du brouillon lit 7,6× moins d'octets (32K lignes au lieu de 248K). Estimation (non mesurée sur GPU) : le coût d'un brouillon passe de ~0,2 à ~0,08 pas, soit ~+20-25 % de débit pour k=2-3. `missile run --draft-vocab 32768` l'active.
 
+### 5.2 Drafter DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, référence CPU)
+
+Petit modèle séparé (5 couches denses à fenêtre glissante de 2048, 754 Mo en BF16) qui propose **7 tokens en une seule passe** : il lit l'entrée de l'attention des couches 20, 24, 28, 32 et 36 de la cible pour chaque position vérifiée, traite un bloc de 8 lignes (le prochain token, puis 7 `<|MASK|>`), garde 16 candidats par position via la tête de la cible, et un sélecteur de rang 256 suit le meilleur chemin. Calcul établi à partir de SGLang et qwengine ; parité avec les fonctions de SGLang ≤ 7e-6 sur les vrais poids. `missile generate --dflash DIR --draft 7 [--lookup] [--draft-vocab N]`.
+
+Mesuré sur le vrai Q4_K_M (greedy ; sortie identique au glouton simple dans les 10 cas) :
+
+| | Code (Fibonacci, 9 passes) | Texte (« why the sky is blue », 35 passes) |
+|---|---|---|
+| **DFlash k=7** | **6,89** tokens/passe | **2,74** |
+| DFlash k=7, vocabulaire 32K | 5,64 | 2,34 |
+| MTP k=2 | 2,70 | 2,18 |
+| MTP k=3 | 2,82 | 2,29 |
+
+Coût calculé sur MI50 : une passe DFlash ≈ 0,25 pas (0,27 Gio de poids W8 + la tête de sortie lue une fois pour les 7 lignes), quel que soit k ; un brouillon MTP ≈ 0,2 pas chacun. Gain estimé contre le décodage simple : code ×2,4-3,0 (MTP k=2 : ×1,4-1,5), texte ×1,3-1,4 avec k=2-3 (MTP : ×1,24). **Adapter k à l'acceptation observée** (7 sur du code, 2-3 sur du texte). Petits échantillons ; greedy seulement (la vérification avec échantillonnage n'est pas faite). GPU à faire : réutilise `vm_gemv`/`vm_gemm`, `vm_attn_*` avec une borne de fenêtre ; 3 nouveaux kernels (convolution, `silu_mul`, sélecteur) ; ~0,3 Go par carte, copié sur les 2 cartes ; 10 Mo de K/V par séquence.
+
 ## 5bis. Prompt processing (prefill)
 
 Mesures publiques : Qwen4-35B-A3B sur 1 MI50 pp512 = 1152 (llama.cpp) / 861-1120 (furnace) ; Qwen3.6-35B-A3B : llmx 1465-1561 sur 1 MI50, **2516 en pipeline par couches sur 2 MI50** (×1,61), 2490 en tensor width 2 ; une R9700 (RDNA4, WMMA) fait 2650-2790. Le prefill est limité par le **calcul** (VALUBusy 80-85 %), pas la mémoire.
