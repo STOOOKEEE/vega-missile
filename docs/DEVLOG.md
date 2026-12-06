@@ -138,3 +138,24 @@ Les entrées précédentes de ce journal gardent l'ancien nom (`opti`).
 - axum + tokio, parce que le streaming SSE et l'annulation à la déconnexion du client y sont simples à faire proprement.
 
 **Bugs & fix.** Le template exige l'ordre des clés JSON de Python : `serde_json` passe en `preserve_order` dans tout le workspace.
+
+## 2026-12-06 — Plusieurs requêtes à la fois (batching continu), `missile serve` sur GPU
+
+**Quoi.**
+- Le moteur GPU sert jusqu'à 16 séquences dans le même pas. `StepInfo` décrit un pas comme une liste de segments (un par séquence) ; chaque kernel lit l'état de la séquence de son token (GDN, K/V, indexeur, PLE, boucle, tête MTP).
+- `hybrid/batch` : admission, prefill par morceaux de 32 tokens à côté des décodages, brouillons MTP / lookup par séquence (au plus `8/B − 1`), annulation, file d'attente. `BatchGenerator` implémente `Generator`.
+- `missile run/bench/serve --parallel N --context C` ; `bench --parallel N` mesure le débit total.
+- `missile serve` tourne sur le GPU par défaut, avec les mêmes options que `missile run` ; `--cpu` pour la référence.
+
+**Pourquoi.** En décodage, la MI50 attend la mémoire : un pas qui sert B requêtes lit les poids une seule fois pour toutes. Calculé (RESEARCH §11) : ~140 tok/s pour une requête seule, ~790 tok/s au total pour 8.
+
+**Cheminement.**
+- Les grilles des kernels ne dépendent que du nombre de tokens du pas : les graphes HIP restent indexés par (tokens, instantanés), pas par la composition du lot.
+- Brouillons limités pour que le pas de vérification reste ≤ 8 tokens, donc dans le GEMV où chaque poids est lu une fois.
+- Sortie identique à une séquence seule : chaque séquence a son propre générateur aléatoire et tire ses tokens ligne par ligne.
+- Les slots survivent aux requêtes (seul `admit` remet une séquence à zéro) : le cache de préfixe pourra reprendre un slot garé.
+- Serveur : la boucle du moteur reste sur le fil principal (le moteur emprunte le GGUF), le serveur HTTP tourne sur un autre fil. Si le moteur s'arrête sur une erreur, le serveur s'arrête proprement (`with_graceful_shutdown`) au lieu de refuser chaque requête.
+
+**Bugs & fix.**
+- Le premier test comparait une séquence en lot à une séquence seule en pas de 1 token : il mesurait l'arrondi dû à la taille du pas, pas une fuite. Comparaison refaite à tailles de pas identiques (logits à 1e-6 près, mêmes tokens).
+- Un pas mixte peut faire basculer un arrondi int8 (~2e-3 sur une séquence). C'est du bruit : une séquence qui lirait la mémoire d'une autre donnerait ~100 % d'écart.

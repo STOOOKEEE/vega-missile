@@ -54,10 +54,12 @@ missile needle MODEL.gguf --lengths 600 --save-prompts DIR --prompts-only   # é
 $PY scripts/fetch_gguf_tensors.py fetch URL P.gguf REGEX      # télécharge seulement certains tenseurs d'un GGUF distant
 $PY scripts/fetch_gguf_tensors.py compare URL LOCAL.gguf REGEX   # quels tenseurs diffèrent du modèle local
 missile run MODEL.gguf --gpus 0,1 -p "..." [--mtp MTP.gguf]      # MI50 (TP 2 cartes)
-missile bench MODEL.gguf --gpus 0,1 [--mtp MTP.gguf]             # prefill + décodage tok/s
+missile bench MODEL.gguf --gpus 0,1 [--mtp MTP.gguf] [--parallel 8]   # prefill + décodage tok/s (débit total avec N requêtes à la fois)
+missile serve MODEL.gguf --gpus 0,1 --parallel 8 --context 32768 --api-keys keys.txt   # API OpenAI (docs/API.md) ; --cpu = référence CPU
 cargo test -p missile-engine --release --test qwen4_emulated -- --test-threads=1    # moteur émulé, Qwen4 (~15 min)
 cargo test -p missile-engine --release --test qwen35_emulated -- --test-threads=1   # moteur émulé, Qwen3.8 (~8 min)
 cargo test -p missile-engine --release --test qwen4_loop_emulated -- --test-threads=1  # moteur émulé, Looped-Qwen4
+cargo test -p missile-engine --release --test batch_emulated -- --test-threads=1   # moteur émulé, plusieurs séquences par pas
 ```
 
 Mise en route sur la machine MI50 : [`docs/MI50-SETUP.md`](docs/MI50-SETUP.md).
@@ -73,9 +75,10 @@ Mise en route sur la machine MI50 : [`docs/MI50-SETUP.md`](docs/MI50-SETUP.md).
 
 - **Référence CPU** : Qwen4 (`qwen4exp`) et Qwen3.8-27B (`qwen35`) collent à HF (max |Δlogit| 2e-4 et 7e-6) ; les vrais Qwen4-35B-A3B et Qwen3.8-27B (Q4_K_M) répondent juste (27B + MTP k=2 : 6/6 brouillons gardés sur une réponse courte). Mesures MTP / lookup / brouillon réduit dans `docs/RESEARCH.md` §5.1.
 - **Kernels gfx906** : pas de 1 à 64 tokens, GEMV pour le décodage, GEMM en tuiles pour le prefill ; chacun testé en émulation, aucun spill.
-- **Moteur GPU** (`hybrid`) : Qwen4-35B-A3B et Qwen3.8-27B, 1 ou 2 cartes (TP), prefill par pas de 64, vérification spéculative (MTP, lookup) avec retour arrière GDN, brouillon à vocabulaire réduit, graphes HIP, échantillonnage ; tout testé en émulation (référence CPU + moteur contre lui-même).
+- **Moteur GPU** (`hybrid`) : Qwen4-35B-A3B et Qwen3.8-27B, 1 ou 2 cartes (TP), prefill par pas de 64, vérification spéculative (MTP, lookup) avec retour arrière GDN, brouillon à vocabulaire réduit, graphes HIP, échantillonnage ; **batching continu** (`hybrid/batch`, jusqu'à 16 séquences par pas, `--parallel`, RESEARCH §11) ; tout testé en émulation (référence CPU + moteur contre lui-même).
+- **Serveur** : `missile serve`, API OpenAI (streaming, outils, réflexion, clés par personne) sur le moteur GPU par lots ou la référence CPU ; voir `docs/API.md`.
 - **Looped-Qwen4** : référence CPU et moteur GPU (`--loop`), ponts validés contre le plugin vLLM, MTP compatible (mesuré) ; voir `docs/RESEARCH.md` §8.
 - **Variantes et long contexte** : `--patch` applique les tenseurs modifiés d'une version « abliterated » (§9, contrôle Q8_0 à mesurer) ; contexte jusqu'à 1M en Q4_K_M (§10), test de rappel `missile needle`.
-- **Dépôt** : https://github.com/STOOOKEEE/vega-missile (branche `feat/rust-engine`). Binaire `missile`, crates `missile-*`, kernels préfixés `vm_` / `VM_`.
-- **Pas encore fait** : MoE groupé par expert et pipeline par couches pour le prefill, Qwen3.8-Flash-Next (il faut des kernels IQ2/IQ3 ou des experts sur CPU pour tenir en 64 Go), serveur HTTP.
+- **Dépôt** : https://github.com/STOOOKEEE/vega-missile (branche `feat/rust-engine`). Binaire `missile`, crates `missile-*`, kernels préfixés `vm_` / `VM_`. Branches à fusionner (référence CPU faite, GPU à faire) : `feat/prefix-cache` (cache des conversations, `docs/CACHE.md`), `feat/dflash2` (drafter DFlash2), `feat/loop4-hc` (adaptateur Loop4-HC v3.0, en cours).
+- **Pas encore fait** : MoE groupé par expert et pipeline par couches pour le prefill, Qwen3.8-Flash-Next (il faut des kernels IQ2/IQ3 ou des experts sur CPU pour tenir en 64 Go).
 - Les MI50 ne sont pas montées (le serveur `pve` ne les voit pas) : **rien n'a tourné sur un vrai GPU**, aucun chiffre de vitesse n'est mesuré.

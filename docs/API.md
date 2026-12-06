@@ -5,6 +5,9 @@
 ## Lancer le serveur
 
 ```bash
+# Les 2 MI50, 8 conversations en parallèle de 32K tokens chacune, MTP
+missile serve MODEL.gguf --gpus 0,1 --parallel 8 --context 32768 --mtp MTP.gguf --api-keys keys.txt
+
 # Référence CPU (lente : ~1 token/s sur Qwen4-35B-A3B, une requête à la fois)
 missile serve MODEL.gguf --cpu --api-keys keys.txt
 
@@ -12,7 +15,7 @@ missile serve MODEL.gguf --cpu --api-keys keys.txt
 missile serve MODEL.gguf --cpu --no-auth
 ```
 
-Pour un modèle découpé, donner le premier fichier (`…-00001-of-00003.gguf`). `--patch` et `--loop DIR` (Looped-Qwen4) marchent comme pour `missile generate`. Le backend GPU (`--gpus 0,1`, batching continu) n'est pas encore branché.
+Pour un modèle découpé, donner le premier fichier (`…-00001-of-00003.gguf`). Les options du modèle et du GPU sont celles de `missile run` : `--gpus`, `--mtp`, `--draft`, `--lookup`, `--draft-vocab`, `--loop DIR`, `--patch`, `--context` (tokens par conversation) et `--parallel` (conversations servies en même temps, batching continu ; les suivantes attendent leur tour). `--cpu` n'accepte que `--patch` et `--loop`.
 
 | Option | Défaut | Rôle |
 |---|---|---|
@@ -42,7 +45,7 @@ Le client envoie `Authorization: Bearer sk-…`. La comparaison se fait en temps
 Le serveur reste sur `127.0.0.1` ; `cloudflared` ouvre la connexion sortante, aucun port à ouvrir sur la box.
 
 ```bash
-missile serve MODEL.gguf --cpu --api-keys keys.txt --port 8080
+missile serve MODEL.gguf --gpus 0,1 --parallel 8 --mtp MTP.gguf --api-keys keys.txt --port 8080
 cloudflared tunnel --url http://127.0.0.1:8080              # tunnel rapide, URL *.trycloudflare.com
 # ou un tunnel nommé sur ton domaine :
 cloudflared tunnel create missile

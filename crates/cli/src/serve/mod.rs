@@ -62,31 +62,35 @@ pub fn run(args: &ServeArgs) -> Result<()> {
         }
     };
     ensure!(args.max_tokens > 0, "--max-tokens must be at least 1");
-    let backend = backend::build(&args.backend)?;
     let model_name = match &args.model_name {
         Some(name) => name.clone(),
-        None => default_model_name(&args.backend.model),
+        None => default_model_name(&args.backend.gpu.model),
     };
-    let state = ServerState {
-        end_tokens: end_tokens(&backend.tokenizer)?,
-        generator: backend.generator,
-        tokenizer: backend.tokenizer,
-        auth,
-        model_name,
-        max_tokens: args.max_tokens,
-    };
-    let runtime = tokio::runtime::Runtime::new().context("start the async runtime")?;
-    runtime.block_on(serve(SocketAddr::new(args.host, args.port), Arc::new(state)))
+    let address = SocketAddr::new(args.host, args.port);
+    let max_tokens = args.max_tokens;
+    backend::run(&args.backend, move |backend, stopped| {
+        let state = ServerState {
+            end_tokens: end_tokens(&backend.tokenizer)?,
+            generator: backend.generator,
+            tokenizer: backend.tokenizer,
+            auth,
+            model_name,
+            max_tokens,
+        };
+        let runtime = tokio::runtime::Runtime::new().context("start the async runtime")?;
+        runtime.block_on(serve(address, Arc::new(state), stopped))
+    })
 }
 
-async fn serve(address: SocketAddr, state: Arc<ServerState>) -> Result<()> {
+/// Serves until the listener fails or `stopped` resolves (the engine is gone).
+async fn serve(address: SocketAddr, state: Arc<ServerState>, stopped: backend::Stopped) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await.with_context(|| format!("bind {address}"))?;
     let keys = match state.auth.key_count() {
         Some(n) => format!("{n} API keys"),
         None => "no authentication".to_string(),
     };
     eprintln!("serving {} on http://{address}/v1 ({keys})", state.model_name);
-    axum::serve(listener, routes::router(state)).await.context("HTTP server")
+    axum::serve(listener, routes::router(state)).with_graceful_shutdown(stopped).await.context("HTTP server")
 }
 
 /// `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` → `Qwen4-35B-A3B-Q4_K_M`.

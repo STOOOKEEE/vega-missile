@@ -1,10 +1,13 @@
-//! What answers the requests: a [`Generator`] and the model's tokenizer.
+//! What answers the requests: a [`Generator`] and the model's tokenizer, on the batched GPU
+//! engine (default) or on the f32 CPU reference (`--cpu`).
 
-use std::path::PathBuf;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use missile_engine::hybrid::batch::server::batch_generator;
 use missile_gguf::GgufModel;
 use missile_model::generate::{Generator, SerialGenerator};
 use missile_model::qwen35::Qwen35Model;
@@ -12,40 +15,60 @@ use missile_model::qwen4::loop_adapter::LoopAdapter;
 use missile_model::qwen4::looped::LoopedQwen4;
 use missile_model::qwen4::Qwen4Model;
 use missile_tokenizer::Tokenizer;
+use tokio::sync::Notify;
+
+use crate::gpu::{self, GpuArgs};
 
 pub struct Backend {
     pub generator: Arc<dyn Generator>,
     pub tokenizer: Arc<Tokenizer>,
 }
 
+/// Resolves once the engine has stopped serving (never for the CPU reference).
+pub type Stopped = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 #[derive(clap::Args)]
 pub struct BackendArgs {
-    pub(crate) model: PathBuf,
-    /// Serves on the f32 CPU reference (one request at a time, about 1 token/s on a 35B).
-    #[arg(long, conflicts_with = "gpus")]
+    /// Model, devices, speculation and batching settings, as for `missile run`.
+    #[command(flatten)]
+    pub(crate) gpu: GpuArgs,
+    /// Serves on the f32 CPU reference instead (one request at a time, about 1 token/s on a 35B).
+    #[arg(long, conflicts_with_all = ["gpus", "mtp", "draft", "lookup", "draft_vocab", "context", "parallel", "emulate"])]
     cpu: bool,
-    /// Serves on these MI50 GPUs with continuous batching (e.g. `0,1`).
-    #[arg(long, value_delimiter = ',')]
-    gpus: Vec<usize>,
-    /// GGUF of tensors replacing the model's tensors of the same name (repeatable).
-    #[arg(long = "patch")]
-    patches: Vec<PathBuf>,
-    /// Recurrent-depth adapter directory (Looped-Qwen4), CPU only.
-    #[arg(long = "loop")]
-    loop_adapter: Option<PathBuf>,
 }
 
-pub fn build(args: &BackendArgs) -> Result<Backend> {
-    if !args.gpus.is_empty() {
-        return gpu(args);
+/// Builds the backend and runs `serve` with it until `serve` returns.
+pub fn run(args: &BackendArgs, serve: impl FnOnce(Backend, Stopped) -> Result<()> + Send) -> Result<()> {
+    if args.cpu {
+        serve(cpu(&args.gpu)?, Box::pin(std::future::pending()))
+    } else {
+        run_gpu(&args.gpu, serve)
     }
-    ensure!(args.cpu, "choose a backend: --cpu (or --gpus once GPU serving is wired)");
-    cpu(args)
 }
 
-/// The batched GPU engine plugs in here: build its `Generator` and return it with the tokenizer.
-fn gpu(args: &BackendArgs) -> Result<Backend> {
-    bail!("GPU serving is not wired yet (--gpus {:?}); use --cpu", args.gpus)
+/// The batched engine stays on this thread (its step loop) while `serve` runs on another; when
+/// the engine fails, `Stopped` resolves so the server shuts down instead of failing every request.
+fn run_gpu(args: &GpuArgs, serve: impl FnOnce(Backend, Stopped) -> Result<()> + Send) -> Result<()> {
+    let gguf = crate::open_model(&args.model, &args.patches)?;
+    let mtp = args.mtp.as_ref().map(GgufModel::open).transpose()?;
+    let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
+    let engine = gpu::load(&gguf, mtp.as_ref(), args)?;
+    let (generator, step_loop) = batch_generator(engine, gpu::batch_options(args))?;
+    let backend = Backend { generator: Arc::new(generator), tokenizer };
+    let engine_stopped = Arc::new(Notify::new());
+    let stopped: Stopped = {
+        let notify = Arc::clone(&engine_stopped);
+        Box::pin(async move { notify.notified().await })
+    };
+    std::thread::scope(|scope| {
+        let server = scope.spawn(move || serve(backend, stopped));
+        // Returns once the server has dropped the generator, or on an engine error.
+        let engine_result = step_loop.run();
+        engine_stopped.notify_one();
+        let server_result = server.join().map_err(|_| anyhow!("the HTTP server thread panicked"))?;
+        engine_result.context("the GPU engine stopped")?;
+        server_result
+    })
 }
 
 // The CPU model borrows its GGUF mapping (and the looped model its base and adapter); the
@@ -61,7 +84,7 @@ fn keep<T>(cell: &'static OnceLock<T>, value: T) -> Result<&'static T> {
 }
 
 /// The CPU reference behind a mutex.
-fn cpu(args: &BackendArgs) -> Result<Backend> {
+fn cpu(args: &GpuArgs) -> Result<Backend> {
     let start = Instant::now();
     let gguf = keep(&GGUF, crate::open_model(&args.model, &args.patches)?)?;
     let tokenizer = Arc::new(Tokenizer::from_gguf(gguf)?);
