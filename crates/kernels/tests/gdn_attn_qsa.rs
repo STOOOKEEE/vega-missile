@@ -1,17 +1,19 @@
 //! The QSA attention pipeline (`vm_attn_prep` → `vm_qsa_index` → `vm_qsa_select` →
-//! `vm_attn_decode` → `vm_attn_merge`) in CPU emulation against
-//! `missile_model::qwen4::qsa::step`, long enough for sparse selection, with T = 1, 3, 8 and
-//! prompt-sized steps; steps mixing several sequences (own caches, raw keys and blocks) against
-//! one reference per sequence; and `vm_qsa_select` alone against `ops::top_k` on 65536 blocks
-//! with ties.
+//! `vm_attn_decode` up to `GEMV_MAX_T` tokens, `vm_attn_prefill` beyond → `vm_attn_merge`) in
+//! CPU emulation against `missile_model::qwen4::qsa::step`, long enough for sparse selection,
+//! with T = 1, 3, 8 and prompt-sized steps; steps mixing several sequences (own caches, raw
+//! keys and blocks) against one reference per sequence; a wider layer (8 query heads per KV
+//! head, selections and dense contexts of several key tiles and splits) with T = 9, 33, 64;
+//! and `vm_qsa_select` alone against `ops::top_k` on 65536 blocks with ties.
 
 #[path = "moe_ple_util/mod.rs"]
 mod util;
 
 use anyhow::Result;
-use missile_kernels::args::core::{StepInfo, MAX_T};
+use missile_kernels::args::core::{StepInfo, GEMV_MAX_T, MAX_T};
 use missile_kernels::args::gdn_attn::{
-    qsa_buffers, AttnDecodeArgs, AttnMergeArgs, AttnPrepArgs, QsaIndexArgs, QsaSelectArgs, QSA_DENSE,
+    attn_prefill_fits, attn_prefill_split, qsa_buffers, AttnDecodeArgs, AttnMergeArgs, AttnPrefillArgs, AttnPrepArgs, QsaIndexArgs,
+    QsaSelectArgs, QSA_DENSE,
 };
 use missile_kernels::emu;
 use missile_model::gdn::OutputGate;
@@ -29,16 +31,37 @@ const F16_KV_TOLERANCE: f32 = 3e-3;
 const F32_TOLERANCE: f32 = 1e-4;
 /// More tokens than the raw index key ring has rows: the ring wraps.
 const N_TOKENS: usize = 100;
-const CAPACITY: usize = 128;
-const N_SPLIT: usize = 3;
+/// Wide layer: well past its budget, so that most tokens are sparse.
+const WIDE_TOKENS: usize = 300;
 const WEIGHT_SCALE: f32 = 1.0;
 const GAIN_SPREAD: f32 = 0.5;
 const ROPE_THETA: f32 = 10_000.0;
 const RMS_EPS: f32 = 1e-6;
 
-/// Tiny Qwen4 attention: 4 query heads, 2 KV heads of 32, indexer 8 × 16, budget 16, ratio 4.
-fn tiny_config() -> Qwen4Config {
-    let (n_head, head_dim) = (4, 32);
+/// A test QSA layer: its configuration and the sizes of its device buffers.
+struct Layer {
+    c: Qwen4Config,
+    /// Cache slots of one sequence.
+    capacity: usize,
+    /// `n_split` the partials are sized for.
+    n_split: usize,
+}
+
+impl Layer {
+    /// Tiny Qwen4 attention: 4 query heads, 2 KV heads of 32, indexer 8 × 16, budget 16, ratio 4.
+    fn tiny() -> Self {
+        Self { c: config(4, 32, 16), capacity: 128, n_split: 3 }
+    }
+
+    /// 16 query heads, 2 KV heads of 64, budget 128: selections and dense contexts span several
+    /// 64-key tiles, the first of the 2 splits several tiles.
+    fn wide() -> Self {
+        Self { c: config(16, 64, 128), capacity: 320, n_split: 2 }
+    }
+}
+
+/// Qwen4 attention with 2 KV heads, indexer 8 × 16, ratio 4.
+fn config(n_head: usize, head_dim: usize, indexer_budget: usize) -> Qwen4Config {
     Qwen4Config {
         n_layer: 1,
         n_embd: n_head * head_dim,
@@ -52,7 +75,7 @@ fn tiny_config() -> Qwen4Config {
         rope_theta: ROPE_THETA,
         indexer_heads: 8,
         indexer_dim: 16,
-        indexer_budget: 16,
+        indexer_budget,
         compress_ratio: 4,
         conv_kernel: 4,
         k_heads: 1,
@@ -140,25 +163,26 @@ struct DeviceQsa {
 }
 
 impl DeviceQsa {
-    fn new(c: &Qwen4Config, sequences: usize) -> Self {
-        let kv = sequences * qsa_buffers::kv_cache(CAPACITY, c.n_head_kv, c.head_dim);
+    fn new(layer: &Layer, sequences: usize) -> Self {
+        let (c, capacity) = (&layer.c, layer.capacity);
+        let kv = sequences * qsa_buffers::kv_cache(capacity, c.n_head_kv, c.head_dim);
         let r = c.compress_ratio;
         Self {
             k_cache: vec![0; kv],
             v_cache: vec![0; kv],
             raw: vec![0.0; sequences * qsa_buffers::raw_keys(c.compress_ratio, c.indexer_dim)],
-            blocks: vec![0.0; sequences * qsa_buffers::blocks(CAPACITY, r, c.indexer_dim)],
+            blocks: vec![0.0; sequences * qsa_buffers::blocks(capacity, r, c.indexer_dim)],
             q: vec![0.0; qsa_buffers::queries(c.n_head, c.head_dim)],
-            scores: vec![0.0; qsa_buffers::scores(CAPACITY, r)],
+            scores: vec![0.0; qsa_buffers::scores(capacity, r)],
             sel: vec![0; qsa_buffers::sel(c.indexer_budget, r)],
             n_sel: vec![0; MAX_T],
-            partial: vec![0.0; qsa_buffers::partial(c.n_head, c.head_dim, N_SPLIT)],
+            partial: vec![0.0; qsa_buffers::partial(c.n_head, c.head_dim, layer.n_split)],
         }
     }
 }
 
-fn max_blocks(c: &Qwen4Config) -> usize {
-    qsa_buffers::max_blocks(CAPACITY, c.compress_ratio)
+fn max_blocks(layer: &Layer) -> usize {
+    qsa_buffers::max_blocks(layer.capacity, layer.c.compress_ratio)
 }
 
 fn sel_stride(c: &Qwen4Config) -> usize {
@@ -190,7 +214,8 @@ struct Part<'a> {
 }
 
 /// Runs the five kernels for the segments `parts` (step rows in their order).
-fn launch_step(w: &AttentionWeights, c: &Qwen4Config, rope: &Rope, dev: &mut DeviceQsa, parts: &[Part]) -> Result<StepOutput> {
+fn launch_step(w: &AttentionWeights, layer: &Layer, rope: &Rope, dev: &mut DeviceQsa, parts: &[Part]) -> Result<StepOutput> {
+    let c = &layer.c;
     let mut step = StepInfo::default();
     for p in parts {
         step.push_segment(p.sequence, p.pos0, p.slot0, &vec![0; p.xs.len()])?;
@@ -216,7 +241,7 @@ fn launch_step(w: &AttentionWeights, c: &Qwen4Config, rope: &Rope, dev: &mut Dev
         head_dim: c.head_dim as i32,
         rope_dim: c.rope_dim as i32,
         rms_eps: c.rms_eps,
-        seq_slots: CAPACITY as i32,
+        seq_slots: layer.capacity as i32,
         pad: 0,
     };
     emu::run_tokens(0, &prep, n_tokens)?;
@@ -237,7 +262,7 @@ fn launch_step(w: &AttentionWeights, c: &Qwen4Config, rope: &Rope, dev: &mut Dev
         rope_dim: c.rope_dim as i32,
         ratio: c.compress_ratio as i32,
         block_budget: (c.indexer_budget / c.compress_ratio) as i32,
-        max_blocks: max_blocks(c) as i32,
+        max_blocks: max_blocks(layer) as i32,
         rms_eps: c.rms_eps,
         raw_rows: qsa_buffers::raw_rows(c.compress_ratio) as i32,
         pad: 0,
@@ -251,11 +276,14 @@ fn launch_step(w: &AttentionWeights, c: &Qwen4Config, rope: &Rope, dev: &mut Dev
         n_sel: dev.n_sel.as_mut_ptr(),
         ratio: c.compress_ratio as i32,
         block_budget: (c.indexer_budget / c.compress_ratio) as i32,
-        max_blocks: max_blocks(c) as i32,
+        max_blocks: max_blocks(layer) as i32,
         sel_stride: sel_stride(c) as i32,
     };
     emu::run_tokens(0, &select, n_tokens)?;
 
+    // As the engine: tiles of keys per KV head for steps longer than a GEMV step.
+    let prefill = n_tokens > GEMV_MAX_T && attn_prefill_fits(c.head_dim, c.n_head / c.n_head_kv);
+    let n_split = if prefill { attn_prefill_split(layer.n_split) } else { layer.n_split as i32 };
     let decode = AttnDecodeArgs {
         step: &step,
         q: dev.q.as_ptr(),
@@ -268,10 +296,14 @@ fn launch_step(w: &AttentionWeights, c: &Qwen4Config, rope: &Rope, dev: &mut Dev
         n_head: c.n_head as i32,
         n_head_kv: c.n_head_kv as i32,
         head_dim: c.head_dim as i32,
-        n_split: N_SPLIT as i32,
-        seq_slots: CAPACITY as i32,
+        n_split,
+        seq_slots: layer.capacity as i32,
     };
-    emu::run_tokens(0, &decode, n_tokens)?;
+    if prefill {
+        emu::run_tokens(0, &AttnPrefillArgs(decode), n_tokens)?;
+    } else {
+        emu::run_tokens(0, &decode, n_tokens)?;
+    }
 
     let mut out = vec![0.0; n_tokens * width];
     let mut a8 = HostA8::zeros(n_tokens * width);
@@ -284,7 +316,7 @@ fn launch_step(w: &AttentionWeights, c: &Qwen4Config, rope: &Rope, dev: &mut Dev
         qkv_stride: qkv_width(c) as i32,
         n_head: c.n_head as i32,
         head_dim: c.head_dim as i32,
-        n_split: N_SPLIT as i32,
+        n_split,
     };
     emu::run_tokens(0, &merge, n_tokens)?;
     Ok(StepOutput { out, a8, n_sel: dev.n_sel[..n_tokens].to_vec() })
@@ -300,50 +332,51 @@ fn expected_n_sel(c: &Qwen4Config, slot: usize) -> i32 {
     }
 }
 
-/// `pos_offset` is the rotary position of slot 0 (1 for the MTP head).
-fn compare(step_tokens: usize, pos_offset: usize, seed: u64) -> Result<()> {
-    let c = tiny_config();
+/// `n_tokens` tokens of one sequence in steps of `step_tokens`; `pos_offset` is the rotary
+/// position of slot 0 (1 for the MTP head).
+fn compare(layer: &Layer, n_tokens: usize, step_tokens: usize, pos_offset: usize, seed: u64) -> Result<()> {
+    let c = &layer.c;
     let mut rng = Rng::new(seed);
-    let host = HostWeights::random(&mut rng, &c);
-    let w = host.view(&c);
+    let host = HostWeights::random(&mut rng, c);
+    let w = host.view(c);
     let rope = Rope::new(c.rope_dim, c.rope_theta);
-    let xs: Vec<Vec<f32>> = (0..N_TOKENS).map(|_| rng.vec(c.n_embd, 1.0)).collect();
+    let xs: Vec<Vec<f32>> = (0..n_tokens).map(|_| rng.vec(c.n_embd, 1.0)).collect();
 
     let mut cpu_state = QsaState::default();
     let cpu_out: Vec<Vec<f32>> =
-        xs.iter().enumerate().map(|(slot, x)| qsa::step(&w, &c, &rope, &mut cpu_state, x, slot + pos_offset)).collect();
+        xs.iter().enumerate().map(|(slot, x)| qsa::step(&w, c, &rope, &mut cpu_state, x, slot + pos_offset)).collect();
 
-    let mut dev = DeviceQsa::new(&c, 1);
+    let mut dev = DeviceQsa::new(layer, 1);
     let width = c.n_embd;
     let mut sparse_tokens = 0;
-    for slot0 in (0..N_TOKENS).step_by(step_tokens) {
-        let n = step_tokens.min(N_TOKENS - slot0);
+    for slot0 in (0..n_tokens).step_by(step_tokens) {
+        let n = step_tokens.min(n_tokens - slot0);
         let part = Part { sequence: 0, xs: &xs[slot0..slot0 + n], slot0, pos0: slot0 + pos_offset };
-        let result = launch_step(&w, &c, &rope, &mut dev, &[part])?;
+        let result = launch_step(&w, layer, &rope, &mut dev, &[part])?;
         let expected_a8 = HostA8::quantize(&result.out);
         assert_eq!(result.a8.q, expected_a8.q, "A8 codes at slot {slot0}");
         assert_eq!(result.a8.d, expected_a8.d, "A8 scales at slot {slot0}");
         for t in 0..n {
             let slot = slot0 + t;
-            assert_eq!(result.n_sel[t], expected_n_sel(&c, slot), "n_sel of slot {slot}");
+            assert_eq!(result.n_sel[t], expected_n_sel(c, slot), "n_sel of slot {slot}");
             sparse_tokens += usize::from(result.n_sel[t] != QSA_DENSE);
             let out = &result.out[t * width..(t + 1) * width];
             assert_close(out, &cpu_out[slot], F16_KV_TOLERANCE, &format!("output of slot {slot}"));
         }
     }
-    assert!(sparse_tokens > N_TOKENS / 2, "too few sparse tokens: {sparse_tokens}");
-    check_compressed_blocks(&c, &rope, &dev, &w, &xs, pos_offset, 0);
+    assert!(sparse_tokens > n_tokens / 2, "too few sparse tokens: {sparse_tokens}");
+    check_compressed_blocks(layer, &rope, &dev, &w, &xs, pos_offset, 0);
     Ok(())
 }
 
 /// Several sequences per step: `steps[i][s]` tokens of sequence `s` in step `i` (0: absent);
 /// sequence `s` has slot 0 at rotary position `s` (as the MTP head) and is checked against its
 /// own reference (outputs, selection sizes, compressed blocks and raw keys).
-fn compare_sequences(steps: &[&[usize]], seed: u64) -> Result<()> {
-    let c = tiny_config();
+fn compare_sequences(layer: &Layer, steps: &[&[usize]], seed: u64) -> Result<()> {
+    let c = &layer.c;
     let mut rng = Rng::new(seed);
-    let host = HostWeights::random(&mut rng, &c);
-    let w = host.view(&c);
+    let host = HostWeights::random(&mut rng, c);
+    let w = host.view(c);
     let rope = Rope::new(c.rope_dim, c.rope_theta);
     let sequences = steps[0].len();
     let totals: Vec<usize> = (0..sequences).map(|s| steps.iter().map(|step| step[s]).sum()).collect();
@@ -353,11 +386,11 @@ fn compare_sequences(steps: &[&[usize]], seed: u64) -> Result<()> {
         .enumerate()
         .map(|(s, seq_xs)| {
             let mut state = QsaState::default();
-            seq_xs.iter().enumerate().map(|(slot, x)| qsa::step(&w, &c, &rope, &mut state, x, slot + s)).collect()
+            seq_xs.iter().enumerate().map(|(slot, x)| qsa::step(&w, c, &rope, &mut state, x, slot + s)).collect()
         })
         .collect();
 
-    let mut dev = DeviceQsa::new(&c, sequences);
+    let mut dev = DeviceQsa::new(layer, sequences);
     let width = c.n_embd;
     let mut next = vec![0; sequences];
     let mut sparse_tokens = 0;
@@ -367,13 +400,13 @@ fn compare_sequences(steps: &[&[usize]], seed: u64) -> Result<()> {
             .filter(|&s| step[s] > 0)
             .map(|s| Part { sequence: s, xs: &xs[s][next[s]..next[s] + step[s]], slot0: next[s], pos0: next[s] + s })
             .collect();
-        let result = launch_step(&w, &c, &rope, &mut dev, &parts)?;
+        let result = launch_step(&w, layer, &rope, &mut dev, &parts)?;
         let mut row = 0;
         for p in &parts {
             for t in 0..p.xs.len() {
                 let (s, slot) = (p.sequence, p.slot0 + t);
                 let what = format!("step {i}, sequence {s}, slot {slot}");
-                assert_eq!(result.n_sel[row], expected_n_sel(&c, slot), "{what}: n_sel");
+                assert_eq!(result.n_sel[row], expected_n_sel(c, slot), "{what}: n_sel");
                 sparse_tokens += usize::from(result.n_sel[row] != QSA_DENSE);
                 assert_close(&result.out[row * width..(row + 1) * width], &cpu[s][slot], F16_KV_TOLERANCE, &format!("{what}: output"));
                 row += 1;
@@ -383,7 +416,7 @@ fn compare_sequences(steps: &[&[usize]], seed: u64) -> Result<()> {
     }
     assert!(sparse_tokens > 0, "no sparse token");
     for (s, seq_xs) in xs.iter().enumerate() {
-        check_compressed_blocks(&c, &rope, &dev, &w, seq_xs, s, s);
+        check_compressed_blocks(layer, &rope, &dev, &w, seq_xs, s, s);
     }
     Ok(())
 }
@@ -391,7 +424,7 @@ fn compare_sequences(steps: &[&[usize]], seed: u64) -> Result<()> {
 /// The stored compressed keys of `sequence` equal RoPE(RMS(mean of raw keys)) at each block's
 /// first position.
 fn check_compressed_blocks(
-    c: &Qwen4Config,
+    layer: &Layer,
     rope: &Rope,
     dev: &DeviceQsa,
     w: &AttentionWeights,
@@ -399,9 +432,10 @@ fn check_compressed_blocks(
     pos_offset: usize,
     sequence: usize,
 ) {
+    let c = &layer.c;
     let d = c.indexer_dim;
     let r = c.compress_ratio;
-    let blocks = &dev.blocks[sequence * qsa_buffers::blocks(CAPACITY, r, d)..];
+    let blocks = &dev.blocks[sequence * qsa_buffers::blocks(layer.capacity, r, d)..];
     let raw = &dev.raw[sequence * qsa_buffers::raw_keys(r, d)..];
     for b in 0..xs.len() / r {
         let mut key = vec![0.0; d];
@@ -424,26 +458,26 @@ fn check_compressed_blocks(
 
 #[test]
 fn qsa_single_token_steps() -> Result<()> {
-    compare(1, 0, 11)
+    compare(&Layer::tiny(), N_TOKENS, 1, 0, 11)
 }
 
 #[test]
 fn qsa_three_token_steps() -> Result<()> {
-    compare(3, 0, 12)
+    compare(&Layer::tiny(), N_TOKENS, 3, 0, 12)
 }
 
 /// MTP-like cache whose slot 0 sits at rotary position 1, with speculative-sized steps.
 #[test]
 fn qsa_offset_positions_eight_token_steps() -> Result<()> {
-    compare(8, 1, 13)
+    compare(&Layer::tiny(), N_TOKENS, 8, 1, 13)
 }
 
 /// Prompt-sized steps: 24 tokens (several query tiles, fresh blocks in chunks), then
 /// `MAX_T`-token steps.
 #[test]
 fn qsa_prompt_steps() -> Result<()> {
-    compare(24, 1, 14)?;
-    compare(MAX_T, 0, 15)
+    compare(&Layer::tiny(), N_TOKENS, 24, 1, 14)?;
+    compare(&Layer::tiny(), N_TOKENS, MAX_T, 0, 15)
 }
 
 /// Three sequences of different lengths and rotary offsets: decode tokens next to verification-
@@ -451,7 +485,31 @@ fn qsa_prompt_steps() -> Result<()> {
 #[test]
 fn qsa_several_sequences_per_step() -> Result<()> {
     let steps: [&[usize]; 7] = [&[20, 0, 0], &[1, 30, 0], &[3, 1, 40], &[1, 8, 1], &[8, 1, 20], &[1, 30, 3], &[2, 1, 1]];
-    compare_sequences(&steps, 16)
+    compare_sequences(&Layer::tiny(), &steps, 16)
+}
+
+#[test]
+fn qsa_wide_nine_token_steps() -> Result<()> {
+    compare(&Layer::wide(), WIDE_TOKENS, GEMV_MAX_T + 1, 0, 17)
+}
+
+#[test]
+fn qsa_wide_33_token_steps() -> Result<()> {
+    compare(&Layer::wide(), WIDE_TOKENS, 33, 1, 18)
+}
+
+#[test]
+fn qsa_wide_prompt_steps() -> Result<()> {
+    compare(&Layer::wide(), WIDE_TOKENS, MAX_T, 0, 19)
+}
+
+/// Prompt-sized steps of three sequences: two go sparse, the third stays dense; decode-sized
+/// segments inside prompt-sized steps.
+#[test]
+fn qsa_wide_several_sequences_per_step() -> Result<()> {
+    let steps: Vec<[usize; 3]> = (0..10).map(|i| [24, 16 + (i % 3) * 8, if i % 4 == 0 { 1 } else { 8 }]).collect();
+    let steps: Vec<&[usize]> = steps.iter().map(|s| s.as_slice()).collect();
+    compare_sequences(&Layer::wide(), &steps, 20)
 }
 
 /// Exact top-k over 65536 blocks (256K context at ratio 4) with many ties, -0.0 and negatives.

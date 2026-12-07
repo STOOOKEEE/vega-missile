@@ -24,14 +24,19 @@ pub const FORMAT_F32: i32 = 3;
 /// Block size of `vm_gemv`, and output rows per block (one wave per row).
 pub const GEMV_BLOCK: u32 = 256;
 pub const GEMV_ROWS_PER_BLOCK: u32 = 4;
+/// Columns from which a W8/F16/F32 `vm_gemv` row takes a whole block (its waves split the
+/// row); W4 rows are never split. Same rule as `kernels/gemv.hip`.
+pub const GEMV_SPLIT_COLS: i32 = 4096;
 /// Most tokens of an `vm_gemv` step (larger steps use `vm_gemm`).
 pub const GEMV_MAX_T: usize = 8;
 /// Block size and output tile (weight rows × tokens) of `vm_gemm`.
 pub const GEMM_BLOCK: u32 = 256;
 pub const GEMM_TILE_ROWS: usize = 64;
 pub const GEMM_TILE_TOKENS: usize = 64;
-/// Block size of the element-wise generic kernels (quantize, norm, embed, hc mix/inject).
+/// Block size of the element-wise generic kernels (quantize, embed, hc mix/inject).
 pub const ELEMENTWISE_BLOCK: u32 = 256;
+/// Block size of `vm_group_norm_quant` (one block per group and token, see `kernels/norm.hip`).
+pub const NORM_BLOCK: u32 = 1024;
 /// Block size and selection limits of `vm_argmax` / `vm_topk_logits`.
 pub const TOPK_BLOCK: u32 = 256;
 pub const TOPK_CHUNK: usize = 4096;
@@ -318,7 +323,9 @@ impl Kernel for QuantizeA8Args {
 impl Kernel for GemvArgs {
     const NAME: &'static str = "vm_gemv";
     fn launch_dims(&self) -> LaunchDims {
-        ([blocks(self.w.rows, GEMV_ROWS_PER_BLOCK as usize), 1, 1], [GEMV_BLOCK, 1, 1])
+        let split = self.w.cols >= GEMV_SPLIT_COLS && self.w.format != FORMAT_W4;
+        let rows_per_block = if split { 1 } else { GEMV_ROWS_PER_BLOCK as usize };
+        ([blocks(self.w.rows, rows_per_block), 1, 1], [GEMV_BLOCK, 1, 1])
     }
 }
 
@@ -339,7 +346,7 @@ impl Kernel for GroupNormQuantArgs {
         self.launch_dims_for(MAX_T)
     }
     fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
-        ([self.groups.max(0) as u32, token_grid(tokens), 1], ELEMENTWISE_BLOCK_DIMS)
+        ([self.groups.max(0) as u32, token_grid(tokens), 1], [NORM_BLOCK, 1, 1])
     }
 }
 

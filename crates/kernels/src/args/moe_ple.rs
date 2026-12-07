@@ -25,6 +25,18 @@ pub const MOE_DOWN_BLOCK: u32 = 256;
 /// Output rows per `vm_moe_down` block (one wave each).
 pub const MOE_DOWN_ROWS: usize = MOE_DOWN_BLOCK as usize / 64;
 
+/// Threads of `vm_moe_sort` (one block).
+pub const MOE_SORT_BLOCK: u32 = 256;
+/// Assignments of one expert served by one block of the grouped kernels.
+pub const MOE_GROUP_TOKENS: usize = 8;
+/// [`MoeItem::expert`] of the shared expert's items.
+pub const MOE_SHARED_ITEM: i32 = -1;
+/// Threads of `vm_moe_group_down`; grid `(ceil(n_embd / MOE_GROUP_DOWN_ROWS), items)`.
+pub const MOE_GROUP_DOWN_BLOCK: u32 = 256;
+pub const MOE_GROUP_DOWN_ROWS: usize = 64;
+/// Threads of `vm_moe_combine`; grid `(ceil(n / MOE_COMBINE_BLOCK), T)`.
+pub const MOE_COMBINE_BLOCK: u32 = 256;
+
 /// Threads of `vm_ple_mix`; grid = `hc` (one block per stream).
 pub const PLE_MIX_BLOCK: u32 = 256;
 pub const PLE_CONV_TAPS: usize = 4;
@@ -41,6 +53,16 @@ pub const ALLREDUCE2_BLOCK: u32 = 256;
 /// 256 local rows of 2-GPU TP).
 pub fn moe_h_stride(expert_ffn: usize, shared_ffn: usize) -> usize {
     expert_ffn.max(shared_ffn).next_multiple_of(MOE_GATE_UP_ROWS)
+}
+
+/// Most work items `vm_moe_sort` can produce for a step of `tokens` tokens: every routed
+/// expert with `n` assignments takes `ceil(n / MOE_GROUP_TOKENS)` items (at most
+/// `min(n_expert, tokens · k)` experts share the `tokens · k` assignments), and the shared
+/// expert `ceil(tokens / MOE_GROUP_TOKENS)`.
+pub fn moe_max_items(tokens: usize, k: usize, n_expert: usize) -> usize {
+    let assignments = tokens * k;
+    let experts = n_expert.min(assignments);
+    (assignments + experts * (MOE_GROUP_TOKENS - 1)) / MOE_GROUP_TOKENS + tokens.div_ceil(MOE_GROUP_TOKENS)
 }
 
 fn dims(grid: [usize; 3], block: u32) -> LaunchDims {
@@ -135,6 +157,142 @@ impl Kernel for MoeDownArgs {
 
     fn launch_dims(&self) -> LaunchDims {
         dims([count(self.down.rows).div_ceil(MOE_DOWN_ROWS), 1, 1], MOE_DOWN_BLOCK)
+    }
+}
+
+/// One work item of the grouped MoE kernels: up to [`MOE_GROUP_TOKENS`] assignments of one expert.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MoeItem {
+    /// Routed expert, or [`MOE_SHARED_ITEM`].
+    pub expert: i32,
+    /// First entry of the item in [`MoeGroups::assign`].
+    pub first: i32,
+    pub count: i32,
+    pub pad: i32,
+}
+
+/// Written by `vm_moe_sort`, read by the grouped kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MoeGroups {
+    /// `[1]`.
+    pub n_items: *mut i32,
+    /// `[moe_max_items(T)]`: routed experts in ascending order, then the shared expert.
+    pub items: *mut MoeItem,
+    /// `[T][k + 1]` assignment codes `t · (k + 1) + slot`, grouped by item.
+    pub assign: *mut i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MoeSortArgs {
+    pub step: *const StepInfo,
+    /// `[T][k]`, distinct experts per token.
+    pub ids: *const i32,
+    pub groups: MoeGroups,
+    /// At most [`MOE_MAX_EXPERTS`].
+    pub n_expert: i32,
+    pub k: i32,
+}
+
+impl Kernel for MoeSortArgs {
+    const NAME: &'static str = "vm_moe_sort";
+
+    fn launch_dims(&self) -> LaunchDims {
+        dims([1, 1, 1], MOE_SORT_BLOCK)
+    }
+}
+
+/// Same output as [`MoeGateUpArgs`], one block per (row tile, work item).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MoeGroupGateUpArgs {
+    pub step: *const StepInfo,
+    pub gate: Mat,
+    pub up: Mat,
+    pub shared_gate: Mat,
+    pub shared_up: Mat,
+    pub x: A8,
+    pub groups: MoeGroups,
+    pub h: *mut f32,
+    pub hq: A8,
+    pub k: i32,
+    pub h_stride: i32,
+    /// Sizes the grid ([`moe_max_items`]).
+    pub n_expert: i32,
+    pub pad: i32,
+}
+
+impl Kernel for MoeGroupGateUpArgs {
+    const NAME: &'static str = "vm_moe_group_gate_up";
+
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        let items = moe_max_items(token_grid(tokens) as usize, count(self.k), count(self.n_expert));
+        dims([count(self.h_stride) / MOE_GATE_UP_ROWS, items, 1], MOE_GATE_UP_BLOCK)
+    }
+}
+
+/// `y_slots[t][j] = D_e(j) · h[t][j]` (unweighted), one block per (row tile, work item).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MoeGroupDownArgs {
+    pub step: *const StepInfo,
+    pub down: Mat,
+    pub shared_down: Mat,
+    /// `[T][k + 1][h_stride]`.
+    pub h: A8,
+    pub groups: MoeGroups,
+    /// `[T][k + 1][n_embd]`.
+    pub y_slots: *mut f32,
+    pub k: i32,
+    pub h_stride: i32,
+    /// Sizes the grid ([`moe_max_items`]).
+    pub n_expert: i32,
+    pub pad: i32,
+}
+
+impl Kernel for MoeGroupDownArgs {
+    const NAME: &'static str = "vm_moe_group_down";
+
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        let items = moe_max_items(token_grid(tokens) as usize, count(self.k), count(self.n_expert));
+        dims([count(self.down.rows).div_ceil(MOE_GROUP_DOWN_ROWS), items, 1], MOE_GROUP_DOWN_BLOCK)
+    }
+}
+
+/// `y[t][c] = Σ_j weights[t][j] · y_slots[t][j][c]`, slots in order.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MoeCombineArgs {
+    pub step: *const StepInfo,
+    /// `[T][k + 1][n]`.
+    pub y_slots: *const f32,
+    /// `[T][k + 1]`.
+    pub weights: *const f32,
+    /// `[T][n]`.
+    pub y: *mut f32,
+    pub k: i32,
+    pub n: i32,
+}
+
+impl Kernel for MoeCombineArgs {
+    const NAME: &'static str = "vm_moe_combine";
+
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        dims([count(self.n).div_ceil(MOE_COMBINE_BLOCK as usize), token_grid(tokens) as usize, 1], MOE_COMBINE_BLOCK)
     }
 }
 
@@ -248,6 +406,19 @@ mod tests {
         assert_eq!(size_of::<MoeDownArgs>(), 144);
         assert_eq!(offset_of!(MoeDownArgs, h), 88);
         assert_eq!(offset_of!(MoeDownArgs, k), 136);
+        assert_eq!(size_of::<MoeItem>(), 16);
+        assert_eq!(size_of::<MoeGroups>(), 24);
+        assert_eq!(size_of::<MoeSortArgs>(), 48);
+        assert_eq!(offset_of!(MoeSortArgs, n_expert), 40);
+        assert_eq!(size_of::<MoeGroupGateUpArgs>(), 264);
+        assert_eq!(offset_of!(MoeGroupGateUpArgs, groups), 192);
+        assert_eq!(offset_of!(MoeGroupGateUpArgs, hq), 224);
+        assert_eq!(offset_of!(MoeGroupGateUpArgs, k), 248);
+        assert_eq!(size_of::<MoeGroupDownArgs>(), 160);
+        assert_eq!(offset_of!(MoeGroupDownArgs, groups), 112);
+        assert_eq!(offset_of!(MoeGroupDownArgs, k), 144);
+        assert_eq!(size_of::<MoeCombineArgs>(), 40);
+        assert_eq!(offset_of!(MoeCombineArgs, k), 32);
         assert_eq!(size_of::<PleMixArgs>(), 80);
         assert_eq!(offset_of!(PleMixArgs, n_embd), 64);
         assert_eq!(size_of::<AllReduce2Link>(), 56);
@@ -266,5 +437,16 @@ mod tests {
         assert_eq!(moe_h_stride(256, 256), 256);
         assert_eq!(moe_h_stride(32, 64), 64);
         assert_eq!(moe_h_stride(32, 32), 64);
+    }
+
+    #[test]
+    fn max_items_bounds_the_sort() {
+        // One token: its k experts and the shared one.
+        assert_eq!(moe_max_items(1, 8, 256), 9);
+        // 64 tokens: 256 experts, 64 more items for crowded experts, 8 shared items.
+        assert_eq!(moe_max_items(64, 8, 256), 288 + 8);
+        // Every token on the same expert: 64 / 8 items fit under the bound.
+        assert!(moe_max_items(64, 1, 1) >= 8 + 8);
+        assert_eq!(moe_max_items(3, 0, 0), 1);
     }
 }

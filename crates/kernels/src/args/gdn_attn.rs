@@ -28,6 +28,16 @@ pub const QSA_TILE_BLOCKS: u32 = 32;
 pub const QSA_SELECT_BLOCK: u32 = 512;
 /// Block size of `vm_attn_decode` (grid: `(n_head_kv * n_split, T)`).
 pub const ATTN_DECODE_BLOCK: u32 = 256;
+/// Block size of `vm_attn_prefill` (grid: `(n_head_kv * n_split, T)`, as `vm_attn_decode`).
+pub const ATTN_PREFILL_BLOCK: u32 = 256;
+/// `n_split` of `vm_attn_prefill`: with `T` tokens per step there is already enough work
+/// to fill the GPU, fewer and longer splits keep each staged key tile full.
+pub const ATTN_PREFILL_SPLIT: usize = 8;
+/// Most query heads per KV head of `vm_attn_decode` and `vm_attn_prefill`.
+pub const ATTN_MAX_GROUP: usize = 8;
+/// Head dims of `vm_attn_prefill`: a power of two in this range.
+pub const ATTN_PREFILL_MIN_HEAD_DIM: usize = 32;
+pub const ATTN_PREFILL_MAX_HEAD_DIM: usize = 256;
 /// Block size of `vm_attn_merge` (grid: `(ceil(n_head * head_dim / block), T)`).
 pub const ATTN_MERGE_BLOCK: u32 = 256;
 /// Floats per decode partial beyond the `head_dim` accumulators (`m`, `l`).
@@ -46,6 +56,18 @@ pub const ATTN_MAX_SPLIT: usize = 64;
 /// `attn_split_for(budget + ratio)` is a constant that a recorded graph can keep.
 pub fn attn_split_for(max_keys: usize) -> i32 {
     max_keys.div_ceil(ATTN_KEYS_PER_SPLIT).clamp(1, ATTN_MAX_SPLIT) as i32
+}
+
+/// Whether `vm_attn_prefill` handles this head geometry (else `vm_attn_decode` does).
+pub fn attn_prefill_fits(head_dim: usize, group: usize) -> bool {
+    head_dim.is_power_of_two()
+        && (ATTN_PREFILL_MIN_HEAD_DIM..=ATTN_PREFILL_MAX_HEAD_DIM).contains(&head_dim)
+        && group <= ATTN_MAX_GROUP
+}
+
+/// `n_split` of `vm_attn_prefill` when the partials are sized for `n_split` splits.
+pub fn attn_prefill_split(n_split: usize) -> i32 {
+    ATTN_PREFILL_SPLIT.min(n_split) as i32
 }
 
 /// Buffer sizes (in elements) of one QSA layer: per sequence of `capacity` slots (KV caches,
@@ -221,6 +243,12 @@ pub struct AttnDecodeArgs {
     pub seq_slots: i32,
 }
 
+/// `vm_attn_prefill`: the arguments of `vm_attn_decode` (same partials, merged by
+/// `vm_attn_merge`), for steps of more than `GEMV_MAX_T` tokens.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy)]
+pub struct AttnPrefillArgs(pub AttnDecodeArgs);
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AttnMergeArgs {
@@ -298,6 +326,18 @@ impl Kernel for AttnDecodeArgs {
 
     fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
         ([count(self.n_head_kv * self.n_split), token_grid(tokens), 1], [ATTN_DECODE_BLOCK, 1, 1])
+    }
+}
+
+impl Kernel for AttnPrefillArgs {
+    const NAME: &'static str = "vm_attn_prefill";
+
+    fn launch_dims(&self) -> LaunchDims {
+        self.launch_dims_for(MAX_T)
+    }
+
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        ([count(self.0.n_head_kv * self.0.n_split), token_grid(tokens), 1], [ATTN_PREFILL_BLOCK, 1, 1])
     }
 }
 

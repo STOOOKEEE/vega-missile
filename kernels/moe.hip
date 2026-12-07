@@ -1,56 +1,30 @@
 // Mixture of experts: router (softmax, top-k, renormalisation, shared-expert gate), fused
 // gate/up SwiGLU per expert slot, and the weighted down projection. Reference:
-// missile_model::qwen4::moe::{route, forward}.
+// missile_model::qwen4::moe::{route, forward}. The engine uses these kernels for one-token
+// steps; longer steps go through the expert-grouped kernels of moe_group.hip.
 #include "include/vm.h"
+#include "include/moe_common.h"
 
 #define MOE_NO_EXPERT 0x7fffffff
-#define MOE_W4_CODE_BYTES (VM_QBLOCK / 2)
-#define MOE_GATE_UP_WAVES (MOE_GATE_UP_BLOCK / VM_WAVE_SIZE)
-#define MOE_ROWS_PER_WAVE (MOE_GATE_UP_ROWS / MOE_GATE_UP_WAVES)
 // Tokens of vm_moe_gate_up whose rows of h are in LDS at once (one bit each in a mask).
 #define MOE_TOKEN_TILE 32
 
-static_assert(MOE_GATE_UP_ROWS == 2 * VM_QBLOCK, "a wave quantizes two A8 blocks of h");
 static_assert(MOE_ROUTE_BLOCK == VM_WAVE_SIZE, "the router is one wave per token");
-
-// Wave index as a scalar: rows derived from it keep their weight pointers in SGPRs.
-VM_DEVICE int32_t moe_wave() { return wave_uniform((int32_t)wave_id()); }
 
 struct MoeOpMin {
     template <typename T> VM_DEVICE T apply(T a, T b) { return a < b ? a : b; }
 };
 
-// ---------------------------------------------------------------------------------------
-// Expert weight blocks: a Mat describes one expert; expert e starts at row e · rows.
-// ---------------------------------------------------------------------------------------
-// One weight row of an expert matrix, expert offset included.
-struct MoeRow {
-    const uint8_t* codes;
-    const uint16_t* scales;
-    const uint16_t* mins;  // W4 only
-};
-
-template <int FORMAT>
-VM_DEVICE MoeRow moe_row(const Mat& w, size_t row) {
-    static_assert(FORMAT == VM_W8 || FORMAT == VM_W4, "experts are W8 or W4");
-    const size_t code_bytes = FORMAT == VM_W8 ? (size_t)w.stride : (size_t)w.stride / 2;
-    const size_t blocks = (size_t)(w.cols / VM_QBLOCK);
-    const uint16_t* mins = FORMAT == VM_W4 ? w.mins + row * blocks : nullptr;
-    return MoeRow{(const uint8_t*)w.codes + row * code_bytes, w.scales + row * blocks, mins};
-}
-
 // Dot of block `b` of a weight row with one A8 block (scale xd, xs = xd·Σq).
 template <int FORMAT>
-VM_DEVICE float moe_block_dot(const MoeRow& w, int32_t b, const int8_t* xq, float xd, float xs) {
-    const float wd = f16_bits_to_f32(w.scales[b]);
-    if (FORMAT == VM_W8) return w8_block_dot((const int8_t*)w.codes + b * VM_QBLOCK, wd, xq, xd);
-    return w4_block_dot(w.codes + b * MOE_W4_CODE_BYTES, wd, f16_bits_to_f32(w.mins[b]), xq, xd, xs);
+VM_DEVICE float moe_row_block_dot(const MoeRow& w, int32_t b, const int8_t* xq, float xd, float xs) {
+    return moe_block_dot<FORMAT>(moe_load_block<FORMAT>(w, b), xq, xd, xs);
 }
 
 // Same, for a format known only at run time.
 VM_DEVICE float moe_block_dot_any(const Mat& w, size_t row, int32_t b, const int8_t* xq, float xd, float xs) {
-    if (w.format == VM_W8) return moe_block_dot<VM_W8>(moe_row<VM_W8>(w, row), b, xq, xd, xs);
-    return moe_block_dot<VM_W4>(moe_row<VM_W4>(w, row), b, xq, xd, xs);
+    if (w.format == VM_W8) return moe_row_block_dot<VM_W8>(moe_row<VM_W8>(w, row), b, xq, xd, xs);
+    return moe_row_block_dot<VM_W4>(moe_row<VM_W4>(w, row), b, xq, xd, xs);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -157,8 +131,8 @@ VM_DEVICE void moe_gate_up_row(const Mat& gate, const Mat& up, size_t row, const
         for (int32_t b = lane_id(); b < blocks; b += VM_WAVE_SIZE) {
             const size_t block = (size_t)(tile.t0 + t) * blocks + b;
             const int8_t* xq = x.q + block * VM_QBLOCK;
-            g += moe_block_dot<FORMAT>(gate_row, b, xq, x.d[block], x.s[block]);
-            u += moe_block_dot<FORMAT>(up_row, b, xq, x.d[block], x.s[block]);
+            g += moe_row_block_dot<FORMAT>(gate_row, b, xq, x.d[block], x.s[block]);
+            u += moe_row_block_dot<FORMAT>(up_row, b, xq, x.d[block], x.s[block]);
         }
         g = wave_sum(g);
         u = wave_sum(u);
@@ -180,9 +154,7 @@ VM_DEVICE void moe_store_tile(const MoeGateUpArgs& a, int32_t slot, const MoeTok
     const int32_t column = block_x() * MOE_GATE_UP_ROWS;
     for (int32_t t = moe_wave(); t < tile.n; t += MOE_GATE_UP_WAVES) {
         const size_t base = ((size_t)(tile.t0 + t) * (a.k + 1) + slot) * a.h_stride + column;
-        const float v = h[t][lane_id()];
-        a.h[base + lane_id()] = v;
-        a8_quantize_wave(v, a.hq.q + base, a.hq.d + base / VM_QBLOCK, a.hq.s + base / VM_QBLOCK);
+        moe_store_h(a.h, a.hq, base, h[t][lane_id()]);
     }
 }
 

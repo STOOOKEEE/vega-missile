@@ -3,7 +3,7 @@
 use anyhow::{ensure, Result};
 use missile_kernels::args::core::{topk_parts, MAX_SNAPSHOTS, MAX_T, TOPK_MAX_K};
 use missile_kernels::args::gdn_attn::{attn_split_for, gdn_conv_slots, qsa_buffers, QSA_DENSE};
-use missile_kernels::args::moe_ple::{moe_h_stride, PLE_RING_ROWS};
+use missile_kernels::args::moe_ple::{moe_h_stride, moe_max_items, MoeGroups, MoeItem, PLE_RING_ROWS};
 use super::upload::{DevFfn, DevMixer, DevRead, DevWeights};
 use crate::arch::ArchDims;
 use crate::device::{DevA8, DevBytes, DevF32, DevI32};
@@ -135,6 +135,7 @@ pub struct Activations {
     pub weights: DevF32,
     pub h: DevF32,
     pub hq: DevA8,
+    pub moe_groups: MoeGroupBuffers,
     pub emb: DevF32,
     pub embq: DevA8,
     pub ple_kv: DevF32,
@@ -191,6 +192,7 @@ impl Activations {
             weights: DevF32::zeros(gpu, t * slots)?,
             h: DevF32::zeros(gpu, t * slots * d.h_stride)?,
             hq: DevA8::zeros(gpu, t * slots, d.h_stride)?,
+            moe_groups: MoeGroupBuffers::new(gpu, arch, d.n_embd)?,
             emb: DevF32::zeros(gpu, t * d.ple_dim.max(1))?,
             embq: DevA8::zeros(gpu, t, d.ple_dim.max(1))?,
             ple_kv: DevF32::zeros(gpu, t * d.ple_kv_stride.max(1))?,
@@ -206,6 +208,39 @@ impl Activations {
             topk_counters: DevBytes::zeros(gpu, t * size_of::<u32>())?,
             ones: DevF32::upload(gpu, &vec![1.0; t * d.hc.max(slots)])?,
         })
+    }
+}
+
+/// `i32` words of one [`MoeItem`].
+const MOE_ITEM_WORDS: usize = size_of::<MoeItem>() / size_of::<i32>();
+
+/// Scratch of the expert-grouped MoE (steps of several tokens): the work items of `vm_moe_sort`
+/// and the unweighted per-slot outputs of `vm_moe_group_down`.
+pub struct MoeGroupBuffers {
+    pub n_items: DevI32,
+    pub items: DevI32,
+    pub assign: DevI32,
+    /// `[MAX_T][k + 1][n_embd]`.
+    pub y_slots: DevF32,
+}
+
+impl MoeGroupBuffers {
+    fn new(gpu: &Gpu, arch: &ArchDims, n_embd: usize) -> Result<Self> {
+        // Dense models never group: one-element buffers.
+        let (items, assign, y_slots) = match arch.moe {
+            Some(m) => (moe_max_items(MAX_T, m.k, m.n_expert), MAX_T * (m.k + 1), MAX_T * (m.k + 1) * n_embd),
+            None => (1, 1, 1),
+        };
+        Ok(Self {
+            n_items: DevI32::zeros(gpu, 1)?,
+            items: DevI32::zeros(gpu, items * MOE_ITEM_WORDS)?,
+            assign: DevI32::zeros(gpu, assign)?,
+            y_slots: DevF32::zeros(gpu, y_slots)?,
+        })
+    }
+
+    pub fn view(&self) -> MoeGroups {
+        MoeGroups { n_items: self.n_items.ptr(), items: self.items.ptr().cast::<MoeItem>(), assign: self.assign.ptr() }
     }
 }
 

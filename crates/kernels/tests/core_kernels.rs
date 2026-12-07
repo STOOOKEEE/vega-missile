@@ -101,13 +101,17 @@ fn gemv_matches_matvec_for_every_format() -> Result<()> {
     use MatKernel::Gemv;
     let mut rng = Rng::new(2);
     for n_tokens in [1, 5, GEMV_MAX_T] {
-        for cols in [1056, 2048] {
+        // 1056 and 2048 columns: one wave per row; 4096 and 8192: rows split across a block's
+        // waves (one and two steps per wave), except W4 rows.
+        for cols in [1056, 2048, 4096, 8192] {
             check_matmul(Gemv, &w8_matrix(&mut rng, GEMV_ROWS, cols, 1.0), n_tokens, F32_TOL, &mut rng)?;
             check_matmul(Gemv, &f16_matrix(&mut rng, GEMV_ROWS, cols), n_tokens, F32_TOL, &mut rng)?;
             let values = rng.vec(GEMV_ROWS * cols, 1.0);
             check_matmul(Gemv, &f32_matrix_from(&values, GEMV_ROWS, cols), n_tokens, F32_TOL, &mut rng)?;
         }
-        for cols in [1280, 2048] {
+        // Float rows of a length that is not a multiple of 4 take the element-wise loop.
+        check_matmul(Gemv, &f16_matrix(&mut rng, GEMV_ROWS, 1058), n_tokens, F32_TOL, &mut rng)?;
+        for cols in [1280, 2048, 8192] {
             check_matmul(Gemv, &w4_matrix(&mut rng, GEMV_ROWS, cols), n_tokens, W4_TOL, &mut rng)?;
         }
     }

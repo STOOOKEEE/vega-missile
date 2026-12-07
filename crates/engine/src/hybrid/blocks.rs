@@ -7,16 +7,28 @@ use missile_kernels::args::core::{
     GEMV_MAX_T, QBLOCK, TOPK_MAX_K,
 };
 use missile_kernels::args::gdn_attn::{
-    gdn_conv_slots, qsa_buffers, AttnDecodeArgs, AttnMergeArgs, AttnPrepArgs, GdnStepArgs, QsaIndexArgs, QsaSelectArgs, GDN_GATE_SIGMOID, GDN_GATE_SILU,
+    attn_prefill_fits, attn_prefill_split, gdn_conv_slots, qsa_buffers, AttnDecodeArgs, AttnMergeArgs, AttnPrefillArgs, AttnPrepArgs, GdnStepArgs, QsaIndexArgs,
+    QsaSelectArgs, GDN_GATE_SIGMOID, GDN_GATE_SILU,
 };
-use missile_kernels::args::moe_ple::{AllReduce2InjectArgs, AllReduce2Link, MoeDownArgs, MoeGateUpArgs, MoeRouteArgs, PleMixArgs};
+use missile_kernels::args::moe_ple::{
+    AllReduce2InjectArgs, AllReduce2Link, MoeCombineArgs, MoeDownArgs, MoeGateUpArgs, MoeGroupDownArgs, MoeGroupGateUpArgs, MoeRouteArgs, MoeSortArgs, PleMixArgs,
+    MOE_MAX_EXPERTS,
+};
 use missile_model::gdn::OutputGate;
 
 use super::buffers::LayerMemory;
 use super::exchange::ALLREDUCE_BLOCKS;
 use super::shard::{Head, ShardRunner};
 use super::upload::{DevAttn, DevFfn, DevGdn, DevHyper, DevIndexer, DevLayer, DevMixer, DevMoe, DevPle, DevRead, DevSwiglu};
+use crate::arch::MoeDims;
 use crate::device::{DevBytes, DevF32};
+
+/// Steps of more than `GEMV_MAX_T` tokens (prompt chunks, the steps that also use the tiled
+/// GEMM) run the routed experts grouped by expert (sort, then one read of each chosen expert per
+/// `MOE_GROUP_TOKENS` of its tokens). Decode and draft-verification steps keep the per-slot
+/// kernels until the grouped path is measured there: it changes their summation order, and
+/// batch_emulated's rollback test drifted past its tolerance with it (DEVLOG, 7 December 2026).
+const GROUPED_MOE_MIN_TOKENS: usize = GEMV_MAX_T + 1;
 
 /// A projection input: its A8 view (W8/W4 weights) and its f32 values (F16/F32 weights).
 #[derive(Clone, Copy)]
@@ -287,6 +299,9 @@ impl ShardRunner {
         if let Some(ix) = &at.indexer {
             self.select_keys(cx, ix, raw, blocks)?;
         }
+        // Steps longer than a GEMV step score whole key tiles per KV head (`vm_attn_prefill`).
+        let prefill = cx.t > GEMV_MAX_T && attn_prefill_fits(c.head_dim, at.local_heads / at.local_kv_heads);
+        let n_split = if prefill { attn_prefill_split(self.d.n_split) } else { self.d.n_split as i32 };
         let decode = AttnDecodeArgs {
             step: cx.step,
             q: a.q.ptr(),
@@ -299,10 +314,14 @@ impl ShardRunner {
             n_head: heads,
             n_head_kv: kv_heads,
             head_dim: c.head_dim as i32,
-            n_split: self.d.n_split as i32,
+            n_split,
             seq_slots: self.d.capacity as i32,
         };
-        self.gpu.run(&decode, cx.t)?;
+        if prefill {
+            self.gpu.run(&AttnPrefillArgs(decode), cx.t)?;
+        } else {
+            self.gpu.run(&decode, cx.t)?;
+        }
         let merge = AttnMergeArgs {
             step: cx.step,
             partial: a.partial.ptr(),
@@ -312,7 +331,7 @@ impl ShardRunner {
             qkv_stride: self.d.proj_stride as i32,
             n_head: heads,
             head_dim: c.head_dim as i32,
-            n_split: self.d.n_split as i32,
+            n_split,
         };
         self.gpu.run(&merge, cx.t)
     }
@@ -375,7 +394,52 @@ impl ShardRunner {
             normalize: i32::from(dims.normalize),
         };
         self.gpu.run(&route, cx.t)?;
+        if cx.t >= GROUPED_MOE_MIN_TOKENS {
+            return self.grouped_moe(cx, m, dims);
+        }
         self.swiglu(cx, &m.experts, &m.shared, dims.k, a.weights.ptr())
+    }
+
+    /// Same result as [`Self::swiglu`] for the routed and shared experts of a step of several
+    /// tokens, with the work grouped by expert (docs/KERNELS.md, MoE).
+    fn grouped_moe(&self, cx: Ctx, m: &DevMoe, dims: MoeDims) -> Result<()> {
+        ensure!(dims.n_expert <= MOE_MAX_EXPERTS, "{} experts (at most {MOE_MAX_EXPERTS})", dims.n_expert);
+        let a = &self.a;
+        let groups = a.moe_groups.view();
+        let (k, n_expert, h_stride) = (dims.k as i32, dims.n_expert as i32, self.d.h_stride as i32);
+        self.gpu.run(&MoeSortArgs { step: cx.step, ids: a.ids.ptr(), groups, n_expert, k }, cx.t)?;
+        let gate_up = MoeGroupGateUpArgs {
+            step: cx.step,
+            gate: m.experts.gate.experts(m.experts.local_width),
+            up: m.experts.up.experts(m.experts.local_width),
+            shared_gate: m.shared.gate.mat(),
+            shared_up: m.shared.up.mat(),
+            x: a.xq.view(),
+            groups,
+            h: a.h.ptr(),
+            hq: a.hq.view(),
+            k,
+            h_stride,
+            n_expert,
+            pad: 0,
+        };
+        self.gpu.run(&gate_up, cx.t)?;
+        let y_slots = a.moe_groups.y_slots.ptr();
+        let down = MoeGroupDownArgs {
+            step: cx.step,
+            down: m.experts.down.experts(self.d.n_embd),
+            shared_down: m.shared.down.mat(),
+            h: a.hq.view(),
+            groups,
+            y_slots,
+            k,
+            h_stride,
+            n_expert,
+            pad: 0,
+        };
+        self.gpu.run(&down, cx.t)?;
+        let combine = MoeCombineArgs { step: cx.step, y_slots, weights: a.weights.ptr(), y: a.y.ptr(), k, n: self.d.n_embd as i32 };
+        self.gpu.run(&combine, cx.t)
     }
 
     /// `y = Σ_slot weight · down(silu(gate·x) ⊙ up·x)` over `k` routed experts and the shared one;

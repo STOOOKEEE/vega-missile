@@ -1,7 +1,9 @@
 // vm_group_norm_quant: per-group RMS norm with gain, output in f32 and A8.
 #include "include/vm.h"
 
-#define NORM_BLOCK 256
+// Decode steps have only `groups` blocks (4 for Qwen4): wide blocks keep the loads of a
+// group in flight together.
+#define NORM_BLOCK 1024
 
 // Grid (groups, T); group_size % 32 == 0.
 VM_KERNEL __launch_bounds__(NORM_BLOCK) void vm_group_norm_quant(const GroupNormQuantArgs a) {

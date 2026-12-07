@@ -2,8 +2,10 @@
 //
 // Two stages in one launch: block (part, t) selects the best k of its VM_TOPK_CHUNK
 // logits into the partials; the last block of token t to finish (atomic counter) merges
-// the parts·k candidates. Selection is k rounds of a block-wide "best candidate strictly
-// after the previous pick" in the order (value descending, index ascending).
+// the parts·k candidates. Both use the order (value descending, index ascending). Small k
+// (argmax) take k rounds of a block-wide "best candidate strictly after the previous
+// pick"; larger k sort the candidates in LDS (bitonic), which costs log² n parallel
+// stages instead of k serial block reductions.
 #include "include/vm.h"
 
 #define TOPK_BLOCK 256
@@ -11,6 +13,8 @@
 // Index of "no candidate": sorts after every real index.
 #define TOPK_NO_ID 0x7fffffff
 #define TOPK_MISSING_ID (-1)
+// Largest k selected by rounds; above, by sorting.
+#define TOPK_ROUNDS_MAX_K 4
 
 static_assert(VM_TOPK_CHUNK <= TOPK_CAPACITY, "a part's chunk must fit the candidate buffer");
 
@@ -74,6 +78,73 @@ VM_DEVICE void topk_select(const float* values, const int32_t* ids, int32_t base
     }
 }
 
+VM_DEVICE int32_t topk_pow2(int32_t n) {
+    int32_t m = 1;
+    while (m < n) m *= 2;
+    return m;
+}
+
+// Sorts the m candidates in LDS (m a power of two) best first, by `topk_precedes`.
+VM_DEVICE void topk_bitonic_sort(float* values, int32_t* ids, int32_t m) {
+    for (int32_t size = 2; size <= m; size *= 2) {
+        for (int32_t stride = size / 2; stride > 0; stride /= 2) {
+            for (int32_t i = (int32_t)thread_x(); i < m; i += TOPK_BLOCK) {
+                const int32_t j = i ^ stride;
+                if (j < i) continue;
+                // Runs of `size` alternate best-first and best-last; the last run is the array.
+                const bool best_first = (i & size) == 0;
+                const bool out_of_order = best_first ? topk_precedes(values[j], ids[j], values[i], ids[i])
+                                                     : topk_precedes(values[i], ids[i], values[j], ids[j]);
+                if (out_of_order) {
+                    const float v = values[i];
+                    values[i] = values[j];
+                    values[j] = v;
+                    const int32_t id = ids[i];
+                    ids[i] = ids[j];
+                    ids[j] = id;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Like topk_select, by sorting: the n candidates in LDS (with ids, or id = base + index when
+// `with_ids` is false, written into `ids`) are padded to a power of two with missing
+// entries, sorted, and the first k written. NaN values count as -inf.
+VM_DEVICE void topk_select_sorted(float* values, int32_t* ids, bool with_ids, int32_t base, int32_t n, int32_t k,
+                                    float* out_values, int32_t* out_ids, int32_t missing_id) {
+    const int32_t m = topk_pow2(n > k ? n : k);
+    for (int32_t i = (int32_t)thread_x(); i < m; i += TOPK_BLOCK) {
+        if (i < n) {
+            const float v = values[i];
+            values[i] = v == v ? v : -__builtin_inff();
+            if (!with_ids) ids[i] = base + i;
+        } else {
+            values[i] = -__builtin_inff();
+            ids[i] = TOPK_NO_ID;
+        }
+    }
+    __syncthreads();
+    topk_bitonic_sort(values, ids, m);
+    for (int32_t j = (int32_t)thread_x(); j < k; j += TOPK_BLOCK) {
+        if (out_values) out_values[j] = values[j];
+        out_ids[j] = ids[j] == TOPK_NO_ID ? missing_id : ids[j];
+    }
+    // The merge reuses the arrays.
+    __syncthreads();
+}
+
+// The k best of n candidates in LDS, by rounds or by sorting (see the top of the file).
+VM_DEVICE void topk_choose(float* values, int32_t* ids, bool with_ids, int32_t base, int32_t n, int32_t k,
+                             float* out_values, int32_t* out_ids, int32_t missing_id) {
+    if (k <= TOPK_ROUNDS_MAX_K) {
+        topk_select(values, with_ids ? ids : nullptr, base, n, k, out_values, out_ids, missing_id);
+    } else {
+        topk_select_sorted(values, ids, with_ids, base, n, k, out_values, out_ids, missing_id);
+    }
+}
+
 // Whether this block is the last of token t's parts to finish (its partials are then
 // visible); resets the counter for the next launch.
 VM_DEVICE bool topk_is_last_part(uint32_t* counter) {
@@ -104,7 +175,7 @@ VM_DEVICE void topk_run(const float* logits, int32_t vocab, int32_t k, float* va
     for (int32_t i = (int32_t)thread_x(); i < n; i += TOPK_BLOCK) cand_values[i] = row[i];
     __syncthreads();
     const int64_t part_first = ((int64_t)t * parts + block_x()) * k;
-    topk_select(cand_values, nullptr, first, n, k, part_values + part_first, part_ids + part_first, TOPK_NO_ID);
+    topk_choose(cand_values, cand_ids, false, first, n, k, part_values + part_first, part_ids + part_first, TOPK_NO_ID);
 
     if (!topk_is_last_part(&counters[t])) return;
     const int32_t n_cand = parts * k;
@@ -114,7 +185,7 @@ VM_DEVICE void topk_run(const float* logits, int32_t vocab, int32_t k, float* va
         cand_ids[i] = part_ids[token_first + i];
     }
     __syncthreads();
-    topk_select(cand_values, cand_ids, 0, n_cand, k, values ? values + (int64_t)t * k : nullptr,
+    topk_choose(cand_values, cand_ids, true, 0, n_cand, k, values ? values + (int64_t)t * k : nullptr,
                 ids + (int64_t)t * k, TOPK_MISSING_ID);
 }
 

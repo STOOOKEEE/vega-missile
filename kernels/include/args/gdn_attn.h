@@ -111,6 +111,9 @@ static_assert(sizeof(QsaSelectArgs) == 48, "keep in sync with missile_kernels::Q
 // vm_attn_decode: grid (n_head_kv * n_split, T) x ATTN_DECODE_BLOCK threads; token t attends
 // to the slots of its own sequence step->sequence[t] up to step->slot[t].
 // Limits: head_dim <= 256 and a multiple of 16, n_head / n_head_kv <= 8.
+// vm_attn_prefill takes the same arguments and grid (ATTN_PREFILL_BLOCK threads) and writes
+// the same partials, for steps of many tokens. Limits: head_dim a power of two in [32, 256],
+// n_head / n_head_kv <= 8.
 struct AttnDecodeArgs {
     const StepInfo* step;
     const float* q;              // [T][Hq*D]

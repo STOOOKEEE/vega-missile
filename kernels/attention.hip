@@ -666,6 +666,285 @@ VM_KERNEL __launch_bounds__(ATTN_DECODE_BLOCK) void vm_attn_decode(const AttnDec
 }
 
 // ---------------------------------------------------------------------------------------
+// vm_attn_prefill
+// ---------------------------------------------------------------------------------------
+// Same work and partials as vm_attn_decode, organised for steps of many tokens: the four
+// waves of a workgroup share each tile of 64 keys staged once in LDS. Every wave scores the
+// tile for two query heads (one key per lane, queries read as wave-uniform scalars) and
+// leaves the probabilities in LDS, in place of the keys; then wave w accumulates the values
+// of four heads over one half of the dims, so each value is read twice per workgroup.
+#define ATTN_PREFILL_BLOCK 256
+#define ATTN_PREFILL_WAVES (ATTN_PREFILL_BLOCK / VM_WAVE_SIZE)
+#define ATTN_PREFILL_KEYS VM_WAVE_SIZE
+#define ATTN_PREFILL_HEADS (ATTN_MAX_GROUP / ATTN_PREFILL_WAVES)
+// A key row is staged as 16-byte chunks of 8 halves.
+#define ATTN_CHUNK_HALVES 8
+#define ATTN_MAX_CHUNKS (ATTN_MAX_HEAD_DIM / ATTN_CHUNK_HALVES)
+#define ATTN_MAX_STAGE_PASSES (ATTN_PREFILL_KEYS * ATTN_MAX_CHUNKS / ATTN_PREFILL_BLOCK)
+// Chunk c of row k sits at c ^ (k % span): the 8 lanes of an LDS access read 8 different
+// 4-bank groups.
+#define ATTN_SWIZZLE_SPAN 8
+// Key chunks scored per batch of LDS and query loads.
+#define ATTN_SCORE_UNROLL 4
+// Value accumulation: heads and dims per lane, waves sharing the same heads.
+#define ATTN_PV_HEADS 4
+#define ATTN_PV_DIMS 2
+#define ATTN_PV_DIM_WAVES (ATTN_PREFILL_WAVES * ATTN_PV_HEADS / ATTN_MAX_GROUP)
+// Keys accumulated per batch of value loads.
+#define ATTN_PV_UNROLL 8
+
+static_assert(ATTN_PREFILL_HEADS * ATTN_PREFILL_WAVES == ATTN_MAX_GROUP, "every head is scored");
+static_assert(ATTN_PV_DIMS * VM_WAVE_SIZE * ATTN_PV_DIM_WAVES == ATTN_MAX_HEAD_DIM, "every dim is summed");
+static_assert(ATTN_PREFILL_KEYS % ATTN_PV_UNROLL == 0, "value batches stay in the tile");
+
+// The key tile, then (once scored) the tile's probabilities.
+union AttnPrefillShared {
+    int4 keys[ATTN_PREFILL_KEYS * ATTN_MAX_CHUNKS];
+    struct {
+        float p[ATTN_PREFILL_KEYS][ATTN_MAX_GROUP];
+        float correction[ATTN_MAX_GROUP];  // of the running sums, per head
+    } probs;
+};
+static_assert(sizeof(AttnPrefillShared) == ATTN_PREFILL_KEYS * ATTN_MAX_HEAD_DIM * sizeof(half),
+              "two workgroups per CU");
+
+// The two halves packed in `bits`. Takes a scalar: clang (22, 23) bit-casts a vector element
+// `v[j]` as if it were `v[0]`.
+VM_DEVICE half2 attn_half2(int32_t bits) { return __builtin_bit_cast(half2, bits); }
+
+// Where the keys of one (token, KV head, split) are.
+struct AttnPrefillKeys {
+    const half* k;       // the sequence's K cache at this KV head
+    const half* v;
+    const int32_t* sel;  // the token's selected slots (null: dense)
+    size_t row;          // halves between consecutive slots
+    int32_t lo;
+    int32_t hi;
+};
+
+VM_DEVICE int32_t attn_key_slot(const AttnPrefillKeys& keys, int32_t index) {
+    return keys.sel != nullptr ? keys.sel[index] : index;
+}
+
+// Staging of one key tile: each thread loads `passes` chunks (same chunk column, rows
+// `row0 + pass * rows_per_pass`) to registers, later stored to LDS.
+struct AttnStage {
+    int32_t chunks;  // chunks per row
+    int32_t col;     // this thread's chunk column
+    int32_t row0;
+    int32_t rows_per_pass;
+    int32_t passes;
+    int32_t swizzle;  // mask of the row bits mixed into the column
+    int4 data[ATTN_MAX_STAGE_PASSES];
+};
+
+// Rows past `hi` load the last key again (their scores are masked).
+VM_DEVICE void attn_stage_load(AttnStage& st, const AttnPrefillKeys& keys, int32_t base) {
+    int32_t slots[ATTN_MAX_STAGE_PASSES];
+#pragma unroll
+    for (int32_t i = 0; i < ATTN_MAX_STAGE_PASSES; ++i) {
+        if (i >= st.passes) break;
+        int32_t index = base + st.row0 + i * st.rows_per_pass;
+        slots[i] = attn_key_slot(keys, index < keys.hi ? index : keys.hi - 1);
+    }
+#pragma unroll
+    for (int32_t i = 0; i < ATTN_MAX_STAGE_PASSES; ++i) {
+        if (i >= st.passes) break;
+        st.data[i] = *(const int4*)(keys.k + (size_t)slots[i] * keys.row + st.col * ATTN_CHUNK_HALVES);
+    }
+}
+
+VM_DEVICE void attn_stage_store(const AttnStage& st, int4* tile) {
+#pragma unroll
+    for (int32_t i = 0; i < ATTN_MAX_STAGE_PASSES; ++i) {
+        if (i >= st.passes) break;
+        int32_t r = st.row0 + i * st.rows_per_pass;
+        tile[r * st.chunks + (st.col ^ (r & st.swizzle))] = st.data[i];
+    }
+}
+
+// q . k for the lane's key (row `key` of the tile) and the wave's heads.
+VM_DEVICE void attn_tile_scores(const int4* tile, const AttnStage& st, int32_t key,
+                                  const float* const q[ATTN_PREFILL_HEADS], float dot[ATTN_PREFILL_HEADS]) {
+#pragma unroll
+    for (int32_t i = 0; i < ATTN_PREFILL_HEADS; ++i) dot[i] = 0.0f;
+    const int4* row = tile + key * st.chunks;
+    int32_t mix = key & st.swizzle;
+#pragma unroll ATTN_SCORE_UNROLL
+    for (int32_t c = 0; c < st.chunks; ++c) {
+        int4 raw = row[c ^ mix];
+#pragma unroll
+        for (int32_t j = 0; j < ATTN_CHUNK_HALVES / 2; ++j) {
+            half2 pair = attn_half2(raw[j]);
+            float k0 = f16_to_f32(pair.x);
+            float k1 = f16_to_f32(pair.y);
+            int32_t d = c * ATTN_CHUNK_HALVES + 2 * j;
+#pragma unroll
+            for (int32_t i = 0; i < ATTN_PREFILL_HEADS; ++i) {
+                dot[i] += k0 * q[i][d];
+                dot[i] += k1 * q[i][d + 1];
+            }
+        }
+    }
+}
+
+// acc[i] += p[k][first_head + i] . V[k][d..d + 2] over the first `n` keys of the tile (slot of
+// key k in lane k, probabilities in LDS).
+VM_DEVICE void attn_tile_values(const AttnPrefillKeys& keys, int32_t n, int32_t slot, int32_t d,
+                                  const AttnPrefillShared& sh, int32_t first_head,
+                                  float acc[ATTN_PV_HEADS][ATTN_PV_DIMS]) {
+    for (int32_t k0 = 0; k0 < n; k0 += ATTN_PV_UNROLL) {
+        int32_t raw[ATTN_PV_UNROLL];
+#pragma unroll
+        for (int32_t j = 0; j < ATTN_PV_UNROLL; ++j) {
+            int32_t key_slot = wave_read_lane(slot, (uint32_t)(k0 + j));
+            raw[j] = *(const int32_t*)(keys.v + (size_t)key_slot * keys.row + d);
+        }
+#pragma unroll
+        for (int32_t j = 0; j < ATTN_PV_UNROLL; ++j) {
+            half2 pair = attn_half2(raw[j]);
+            float v[ATTN_PV_DIMS] = {f16_to_f32(pair.x), f16_to_f32(pair.y)};
+            float4 p = *(const float4*)&sh.probs.p[k0 + j][first_head];
+#pragma unroll
+            for (int32_t i = 0; i < ATTN_PV_HEADS; ++i) {
+#pragma unroll
+                for (int32_t e = 0; e < ATTN_PV_DIMS; ++e) acc[i][e] += p[i] * v[e];
+            }
+        }
+    }
+}
+
+VM_KERNEL __launch_bounds__(ATTN_PREFILL_BLOCK) void vm_attn_prefill(const AttnDecodeArgs a) {
+    __shared__ AttnPrefillShared sh;
+    int32_t t = (int32_t)block_y();
+    if (t >= a.step->n_tokens) return;
+    int32_t kv_head = (int32_t)block_x() / a.n_split;
+    int32_t split = (int32_t)block_x() % a.n_split;
+    int32_t group = a.n_head / a.n_head_kv;
+    int32_t wave = wave_uniform((int32_t)wave_id());
+    int32_t lane = (int32_t)lane_id();
+
+    AttnPrefillKeys keys;
+    size_t kv_row = (size_t)a.n_head_kv * a.head_dim;
+    size_t seq_offset = (size_t)a.step->sequence[t] * a.seq_slots * kv_row + (size_t)kv_head * a.head_dim;
+    keys.k = a.k_cache + seq_offset;
+    keys.v = a.v_cache + seq_offset;
+    keys.row = kv_row;
+    int32_t n_sel = a.n_sel[t];
+    keys.sel = n_sel < 0 ? nullptr : a.sel + (size_t)t * a.sel_stride;
+    int32_t n = n_sel < 0 ? a.step->slot[t] + 1 : n_sel;
+    // Whole tiles per split, so that only the last tile of a token is partial.
+    int32_t tiles = (n + ATTN_PREFILL_KEYS - 1) / ATTN_PREFILL_KEYS;
+    int32_t chunk = (tiles + a.n_split - 1) / a.n_split * ATTN_PREFILL_KEYS;
+    keys.lo = split * chunk < n ? split * chunk : n;
+    keys.hi = keys.lo + chunk < n ? keys.lo + chunk : n;
+
+    AttnStage st;
+    st.chunks = a.head_dim / ATTN_CHUNK_HALVES;
+    st.col = (int32_t)thread_x() % st.chunks;
+    st.row0 = (int32_t)thread_x() / st.chunks;
+    st.rows_per_pass = ATTN_PREFILL_BLOCK / st.chunks;
+    st.passes = ATTN_PREFILL_KEYS / st.rows_per_pass;
+    st.swizzle = (st.chunks < ATTN_SWIZZLE_SPAN ? st.chunks : ATTN_SWIZZLE_SPAN) - 1;
+
+    // Scored heads wave + 4 i; a head past the group repeats the first one and is not written.
+    bool head_live[ATTN_PREFILL_HEADS];
+    const float* q[ATTN_PREFILL_HEADS];
+    float m[ATTN_PREFILL_HEADS];
+    float l[ATTN_PREFILL_HEADS];
+#pragma unroll
+    for (int32_t i = 0; i < ATTN_PREFILL_HEADS; ++i) {
+        int32_t g = wave + i * ATTN_PREFILL_WAVES;
+        head_live[i] = g < group;
+        q[i] = a.q + ((size_t)t * a.n_head + kv_head * group + (head_live[i] ? g : wave)) * a.head_dim;
+        m[i] = -__builtin_inff();
+        l[i] = 0.0f;
+    }
+    bool scoring = head_live[0];
+    float scale = 1.0f / __builtin_sqrtf((float)a.head_dim);
+
+    // Summed heads [first_head, + 4) and dims [d, d + 2): lanes past head_dim read dims 0, 1
+    // and heads past the group read unset probabilities, neither is written.
+    int32_t first_head = wave / ATTN_PV_DIM_WAVES * ATTN_PV_HEADS;
+    bool summing = first_head < group;
+    int32_t dim = ((wave % ATTN_PV_DIM_WAVES) * VM_WAVE_SIZE + lane) * ATTN_PV_DIMS;
+    bool dims_live = dim < a.head_dim;
+    int32_t d = dims_live ? dim : 0;
+    float acc[ATTN_PV_HEADS][ATTN_PV_DIMS];
+#pragma unroll
+    for (int32_t i = 0; i < ATTN_PV_HEADS; ++i) {
+#pragma unroll
+        for (int32_t e = 0; e < ATTN_PV_DIMS; ++e) acc[i][e] = 0.0f;
+    }
+
+    if (keys.lo < keys.hi) attn_stage_load(st, keys, keys.lo);
+    for (int32_t base = keys.lo; base < keys.hi; base += ATTN_PREFILL_KEYS) {
+        __syncthreads();
+        attn_stage_store(st, sh.keys);
+        __syncthreads();
+        if (base + ATTN_PREFILL_KEYS < keys.hi) attn_stage_load(st, keys, base + ATTN_PREFILL_KEYS);
+        int32_t live = keys.hi - base < ATTN_PREFILL_KEYS ? keys.hi - base : ATTN_PREFILL_KEYS;
+        bool key_live = lane < live;
+        int32_t slot = key_live ? attn_key_slot(keys, base + lane) : 0;
+
+        float p[ATTN_PREFILL_HEADS];
+        float correction[ATTN_PREFILL_HEADS];
+        if (scoring) {
+            float dot[ATTN_PREFILL_HEADS];
+            attn_tile_scores(sh.keys, st, lane, q, dot);
+#pragma unroll
+            for (int32_t i = 0; i < ATTN_PREFILL_HEADS; ++i) {
+                float score = key_live ? dot[i] * scale : -__builtin_inff();
+                float m_new = __builtin_fmaxf(m[i], wave_max(score));
+                correction[i] = fast_exp(m[i] - m_new);
+                p[i] = fast_exp(score - m_new);
+                m[i] = m_new;
+                l[i] = l[i] * correction[i] + wave_sum(p[i]);
+            }
+        }
+        __syncthreads();
+        if (scoring) {
+#pragma unroll
+            for (int32_t i = 0; i < ATTN_PREFILL_HEADS; ++i) {
+                if (!head_live[i]) continue;
+                int32_t g = wave + i * ATTN_PREFILL_WAVES;
+                sh.probs.p[lane][g] = p[i];
+                if (lane == 0) sh.probs.correction[g] = correction[i];
+            }
+        }
+        __syncthreads();
+        if (!summing) continue;
+#pragma unroll
+        for (int32_t i = 0; i < ATTN_PV_HEADS; ++i) {
+            float c = sh.probs.correction[first_head + i];
+#pragma unroll
+            for (int32_t e = 0; e < ATTN_PV_DIMS; ++e) acc[i][e] *= c;
+        }
+        attn_tile_values(keys, live, slot, d, sh, first_head, acc);
+    }
+
+    size_t partial_stride = (size_t)a.head_dim + ATTN_PARTIAL_EXTRA;
+    float* partial = a.partial + ((size_t)t * a.n_head + kv_head * group) * a.n_split * partial_stride;
+#pragma unroll
+    for (int32_t i = 0; i < ATTN_PREFILL_HEADS; ++i) {
+        int32_t g = wave + i * ATTN_PREFILL_WAVES;
+        if (!head_live[i] || lane != 0) continue;
+        float* dst = partial + ((size_t)g * a.n_split + split) * partial_stride;
+        dst[a.head_dim] = m[i];
+        dst[a.head_dim + 1] = l[i];
+    }
+    if (!summing || !dims_live) return;
+#pragma unroll
+    for (int32_t i = 0; i < ATTN_PV_HEADS; ++i) {
+        int32_t g = first_head + i;
+        if (g >= group) break;
+        float* dst = partial + ((size_t)g * a.n_split + split) * partial_stride;
+#pragma unroll
+        for (int32_t e = 0; e < ATTN_PV_DIMS; ++e) dst[d + e] = acc[i][e];
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // vm_attn_merge
 // ---------------------------------------------------------------------------------------
 #define ATTN_MERGE_BLOCK 256

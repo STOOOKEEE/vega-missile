@@ -57,6 +57,92 @@ struct MoeDownArgs {
 };
 static_assert(sizeof(MoeDownArgs) == 144, "MoeDownArgs layout");
 
+// Expert-grouped MoE (steps of several tokens). vm_moe_sort groups the step's (token, slot)
+// assignments by expert into work items of at most MOE_GROUP_TOKENS assignments of one expert
+// (routed experts in ascending order, then the shared expert for every token); the grouped
+// gate/up and down kernels run one block per (row tile, item), past n_items they exit, and
+// read each expert row once per item; vm_moe_combine sums the slots with their weights.
+// Grids depend only on T (moe_max_items in crates/kernels/src/args/moe_ple.rs).
+#define MOE_SORT_BLOCK 256
+#define MOE_GROUP_TOKENS 8
+#define MOE_SHARED_ITEM (-1)
+// vm_moe_group_down: 16 lanes per output row, MOE_GROUP_DOWN_ROWS rows per block.
+#define MOE_GROUP_DOWN_BLOCK 256
+#define MOE_GROUP_DOWN_ROWS 64
+// vm_moe_combine: grid (ceil(n / MOE_COMBINE_BLOCK), T).
+#define MOE_COMBINE_BLOCK 256
+
+struct MoeItem {
+    int32_t expert;        // routed expert, or MOE_SHARED_ITEM
+    int32_t first;         // first entry of the item in MoeGroups.assign
+    int32_t count;         // 1..MOE_GROUP_TOKENS assignments
+    int32_t pad;
+};
+static_assert(sizeof(MoeItem) == 16, "MoeItem layout");
+
+// Written by vm_moe_sort, read by the grouped kernels.
+struct MoeGroups {
+    int32_t* n_items;      // [1]
+    MoeItem* items;        // [moe_max_items(T)]
+    int32_t* assign;       // [T][k + 1] assignment codes t·(k + 1) + slot, grouped by item
+};
+static_assert(sizeof(MoeGroups) == 24, "MoeGroups layout");
+
+// One block.
+struct MoeSortArgs {
+    const StepInfo* step;
+    const int32_t* ids;    // [T][k], distinct experts per token
+    MoeGroups groups;
+    int32_t n_expert;      // <= MOE_MAX_EXPERTS
+    int32_t k;
+};
+static_assert(sizeof(MoeSortArgs) == 48, "MoeSortArgs layout");
+
+// Same output as vm_moe_gate_up; grid (h_stride / MOE_GATE_UP_ROWS, moe_max_items(T)).
+struct MoeGroupGateUpArgs {
+    const StepInfo* step;
+    Mat gate;              // routed experts [n_expert][rows][cols], W8 or W4
+    Mat up;
+    Mat shared_gate;
+    Mat shared_up;
+    A8 x;                  // [T][cols]
+    MoeGroups groups;
+    float* h;              // [T][k + 1][h_stride]
+    A8 hq;
+    int32_t k;
+    int32_t h_stride;
+    int32_t n_expert;      // sizes the grid
+    int32_t pad;
+};
+static_assert(sizeof(MoeGroupGateUpArgs) == 264, "MoeGroupGateUpArgs layout");
+
+// y_slots[t][j] = D_e(j)·h[t][j], unweighted; grid (ceil(n_embd / MOE_GROUP_DOWN_ROWS),
+// moe_max_items(T)).
+struct MoeGroupDownArgs {
+    const StepInfo* step;
+    Mat down;              // routed experts [n_expert][n_embd][F]
+    Mat shared_down;       // [n_embd][F_shared]
+    A8 h;                  // [T][k + 1][h_stride]
+    MoeGroups groups;
+    float* y_slots;        // [T][k + 1][n_embd]
+    int32_t k;
+    int32_t h_stride;
+    int32_t n_expert;      // sizes the grid
+    int32_t pad;
+};
+static_assert(sizeof(MoeGroupDownArgs) == 160, "MoeGroupDownArgs layout");
+
+// y[t][c] = Σ_j weights[t][j] · y_slots[t][j][c], slots in order.
+struct MoeCombineArgs {
+    const StepInfo* step;
+    const float* y_slots;  // [T][k + 1][n]
+    const float* weights;  // [T][k + 1]
+    float* y;              // [T][n]
+    int32_t k;
+    int32_t n;
+};
+static_assert(sizeof(MoeCombineArgs) == 40, "MoeCombineArgs layout");
+
 // ---------------------------------------------------------------------------------------
 // N-gram embedding (PLE)
 // ---------------------------------------------------------------------------------------
