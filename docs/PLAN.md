@@ -97,5 +97,5 @@ Profils séparés (prompt de 4096 tokens / décodage de 256 tokens) : en prefill
   mesure (`scripts/mi50/`), commits `941043c` et `96d71a0` poussés.
 - [x] Service `vega-missile` relancé sur `96d71a0` (MTP k=2, **sans** `--draft-vocab` : sur du vrai texte il fait perdre,
   1,98 contre 2,19 tokens par passe) ; chat testé par l'API (« La capitale de l'Italie est Rome. »).
-- [ ] Suites émulées sur le code complet : `qwen4_emulated` 7/7 avant l'attention ; `batch_emulated`, `qwen35_emulated`,
-  `qwen4_loop_emulated` et `qwen4_emulated` complet en cours.
+- [x] Suites émulées sur le code final (`656064a`) : `qwen4_emulated` 7/7, `batch_emulated` 8/8, `qwen35_emulated` 6/6,
+  `qwen4_loop_emulated` 7/7.
