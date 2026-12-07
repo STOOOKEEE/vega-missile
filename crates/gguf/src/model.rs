@@ -5,7 +5,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use memmap2::Mmap;
+use memmap2::{Advice, Mmap};
 
 use crate::meta::MetaValue;
 use crate::parse::{parse_file, ParsedFile};
@@ -215,6 +215,19 @@ impl GgufModel {
     /// If `t` does not come from this model.
     pub fn data(&self, t: &TensorInfo) -> &[u8] {
         &self.mmaps[t.file][t.offset..t.offset + t.n_bytes()]
+    }
+
+    /// Tells the kernel that `t` is read at scattered rows (no read-ahead around each access)
+    /// and will be needed soon (it starts loading it into the page cache in the background).
+    ///
+    /// # Panics
+    /// If `t` does not come from this model.
+    pub fn prefetch_for_random_reads(&self, t: &TensorInfo) -> Result<()> {
+        let mmap = &self.mmaps[t.file];
+        for advice in [Advice::Random, Advice::WillNeed] {
+            mmap.advise_range(advice, t.offset, t.n_bytes()).with_context(|| format!("madvise {advice:?} on {}", t.name))?;
+        }
+        Ok(())
     }
 }
 

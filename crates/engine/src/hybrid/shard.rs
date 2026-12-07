@@ -27,7 +27,7 @@ pub enum Head {
 }
 
 /// Where one MTP head row reads its input `h` from.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MtpSource {
     /// The saved input of a sequence (its last verified trunk position).
     Saved(usize),
@@ -35,6 +35,17 @@ pub enum MtpSource {
     Trunk(usize),
     /// Row `i` of the head's previous call (chained drafts).
     Head(usize),
+}
+
+impl MtpSource {
+    /// The next row of the same buffer.
+    fn next_row(self) -> Self {
+        match self {
+            Self::Saved(i) => Self::Saved(i + 1),
+            Self::Trunk(i) => Self::Trunk(i + 1),
+            Self::Head(i) => Self::Head(i + 1),
+        }
+    }
 }
 
 pub struct ShardRunner {
@@ -151,20 +162,27 @@ impl ShardRunner {
         }
     }
 
-    /// Copies the input row of each head row `i` into `h_in[i]`.
+    /// Copies the input row of each head row `i` into `h_in[i]`, one copy per run of
+    /// consecutive rows of the same buffer (a prompt chunk is one run).
     pub fn gather_mtp_inputs(&mut self, sources: &[MtpSource]) -> Result<()> {
         let bytes = self.d.hc_width * size_of::<f32>();
         let trunk = Self::mtp_input(&self.w.head_read, &self.a.r, &self.a.normed);
         let m = self.mtp.as_mut().context("no MTP head attached")?;
         let head = Self::mtp_input(&self.w.head_read, &m.r, &m.normed);
         // The previous call's outputs are read before this call overwrites them.
-        for (i, source) in sources.iter().enumerate() {
-            let (src, row) = match *source {
+        let mut start = 0;
+        while start < sources.len() {
+            let mut end = start + 1;
+            while end < sources.len() && sources[end] == sources[end - 1].next_row() {
+                end += 1;
+            }
+            let (src, row) = match sources[start] {
                 MtpSource::Saved(seq) => (m.h_prev.buffer(), seq),
                 MtpSource::Trunk(row) => (trunk.buffer(), row),
                 MtpSource::Head(row) => (head.buffer(), row),
             };
-            self.gpu.copy_region(m.h_in.buffer_mut(), i * bytes, src, row * bytes, bytes)?;
+            self.gpu.copy_region(m.h_in.buffer_mut(), start * bytes, src, row * bytes, (end - start) * bytes)?;
+            start = end;
         }
         Ok(())
     }
@@ -177,9 +195,9 @@ impl ShardRunner {
         self.gpu.copy_region(m.h_prev.buffer_mut(), seq * bytes, rows.buffer(), row * bytes, bytes)
     }
 
-    /// Queues one MTP head step of `b` tokens (one per sequence): their embeddings with the
-    /// gathered inputs `h`, then the head's block, its head read and the draft projection.
-    pub fn enqueue_mtp(&self, b: usize) -> Result<()> {
+    /// Queues one MTP head step of `b` tokens: their embeddings with the gathered inputs `h`,
+    /// then the head's block and, with `project`, its head read and the draft projection.
+    pub fn enqueue_mtp(&self, b: usize, project: bool) -> Result<()> {
         let m = self.mtp()?;
         let (e, hc) = (self.d.n_embd as i32, self.d.hc as i32);
         let cx = m.step.ctx(m.r.ptr(), b);
@@ -195,6 +213,9 @@ impl ShardRunner {
         self.gpu.run(&HcInjectArgs { r: m.r.ptr(), inject: self.a.ones.ptr(), y: m.ye.ptr(), step, hc, n_embd: e }, cx.t)?;
         let mut sum_call = 0;
         self.layer(cx, &m.w.layer, &m.mem, false, &mut sum_call)?;
+        if !project {
+            return Ok(());
+        }
         let x = self.head_input(cx, &m.w.head_read, m.normed.ptr())?;
         self.head(cx, Head::Draft, x)
     }
@@ -233,9 +254,10 @@ impl ShardRunner {
         Ok(())
     }
 
-    /// Queues the whole step for `t` tokens; `snapshots` keeps the GDN state after each token of
-    /// the segments of at most `MAX_SNAPSHOTS` tokens.
-    pub fn enqueue(&self, t: usize, snapshots: bool) -> Result<()> {
+    /// Queues the whole step for `t` tokens; `head` adds the vocabulary projection (the head read
+    /// always runs: the MTP head takes its input from it); `snapshots` keeps the GDN state after
+    /// each token of the segments of at most `MAX_SNAPSHOTS` tokens.
+    pub fn enqueue(&self, t: usize, head: bool, snapshots: bool) -> Result<()> {
         ensure!((1..=MAX_T).contains(&t), "step of {t} tokens");
         let cx = self.step.ctx(self.a.r.ptr(), t);
         let args = EmbedArgs { table: self.w.embed.mat(), r: cx.r, step: cx.step, hc: self.d.hc as i32, n_embd: self.d.n_embd as i32 };
@@ -253,6 +275,9 @@ impl ShardRunner {
             }
         }
         let x = self.head_input(cx, &self.w.head_read, self.a.normed.ptr())?;
+        if !head {
+            return Ok(());
+        }
         self.head(cx, Head::Full, x)
     }
 

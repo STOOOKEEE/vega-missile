@@ -2,13 +2,16 @@
 #include "include/vm.h"
 
 #define HC_BLOCK 256
+// vm_hc_up_mix: enough lanes for the 4 × 32 gate rows of a block in one pass (decode steps
+// have only n_embd / 32 blocks, so each must keep many loads in flight).
+#define HC_MIX_BLOCK 1024
 #define HC_MAX_RANK 384
 #define HC_MAX_STREAMS 4
 // Channels of x per block (one A8 group), lanes per gate row, rows per wave and per pass.
 #define HC_CHANNELS VM_QBLOCK
 #define HC_ROW_LANES 8
 #define HC_ROWS_PER_WAVE (VM_WAVE_SIZE / HC_ROW_LANES)
-#define HC_ROWS_PER_PASS (HC_BLOCK / HC_ROW_LANES)
+#define HC_ROWS_PER_PASS (HC_MIX_BLOCK / HC_ROW_LANES)
 // Tokens whose low-rank inputs and gates are in LDS at once.
 #define HC_TOKEN_TILE 8
 
@@ -17,17 +20,17 @@
 VM_DEVICE void hc_load_low_rank(const HcUpMixArgs& a, int32_t t0, int32_t n, float* low) {
     const int32_t rank = a.up.cols;
     const float inv_hc = 1.0f / (float)a.hc;
-    for (int32_t i = (int32_t)thread_x(); i < n * rank; i += HC_BLOCK) {
+    for (int32_t i = (int32_t)thread_x(); i < n * rank; i += HC_MIX_BLOCK) {
         const int32_t t = i / rank;
         const int32_t k = i % rank;
         low[k * HC_TOKEN_TILE + t] = fast_silu(a.lo[(int64_t)(t0 + t) * a.lo_stride + k] * inv_hc);
     }
 }
 
-// Writes inject_out[t][s] = 2σ(lo[t][rank + s] / hc) (block 0 only).
+// Writes inject_out[t][s] = 2σ(lo[t][rank + s] / hc) (block (0, 0) only).
 VM_DEVICE void hc_store_inject(const HcUpMixArgs& a, int32_t n_tokens) {
-    if (a.inject_out == nullptr || block_x() != 0) return;
-    for (int32_t i = (int32_t)thread_x(); i < n_tokens * a.hc; i += HC_BLOCK) {
+    if (a.inject_out == nullptr || block_x() != 0 || block_y() != 0) return;
+    for (int32_t i = (int32_t)thread_x(); i < n_tokens * a.hc; i += HC_MIX_BLOCK) {
         const int32_t t = i / a.hc;
         const float logit = a.lo[(int64_t)t * a.lo_stride + a.up.cols + i % a.hc];
         a.inject_out[i] = 2.0f * fast_sigmoid(logit / (float)a.hc);
@@ -95,29 +98,28 @@ VM_DEVICE void hc_store_mixed(const HcUpMixArgs& a, int32_t t0, int32_t n, const
     }
 }
 
-// Grid ceil(n_embd / HC_CHANNELS); up.cols <= HC_MAX_RANK, hc <= HC_MAX_STREAMS,
-// n_embd % 32 == 0. A block computes HC_CHANNELS channels of x for the T tokens, in tiles
-// of HC_TOKEN_TILE tokens.
-VM_KERNEL __launch_bounds__(HC_BLOCK) void vm_hc_up_mix(const HcUpMixArgs a) {
+// Grid (ceil(n_embd / HC_CHANNELS), ceil(T / HC_TOKEN_TILE)); up.cols <= HC_MAX_RANK,
+// hc <= HC_MAX_STREAMS, n_embd % 32 == 0. A block computes HC_CHANNELS channels of x for the
+// tokens of its tile: the tiles of a prefill step run in parallel.
+VM_KERNEL __launch_bounds__(HC_MIX_BLOCK) void vm_hc_up_mix(const HcUpMixArgs a) {
     __shared__ float low[HC_TOKEN_TILE * HC_MAX_RANK];
     __shared__ float mixed[HC_TOKEN_TILE * HC_MAX_STREAMS * HC_CHANNELS];
     const int32_t n_tokens = a.step->n_tokens;
     hc_store_inject(a, n_tokens);
-    for (int32_t t0 = 0; t0 < n_tokens; t0 += HC_TOKEN_TILE) {
-        const int32_t left = n_tokens - t0;
-        const int32_t n = left < HC_TOKEN_TILE ? left : HC_TOKEN_TILE;
-        hc_load_low_rank(a, t0, n, low);
-        // Also orders the previous tile's reads of `mixed` before this tile's writes.
-        __syncthreads();
-        switch (a.up.format) {
-            case VM_W8: hc_gate_rows<VM_W8>(a, t0, n, low, mixed); break;
-            case VM_W4: hc_gate_rows<VM_W4>(a, t0, n, low, mixed); break;
-            case VM_F16: hc_gate_rows<VM_F16>(a, t0, n, low, mixed); break;
-            default: hc_gate_rows<VM_F32>(a, t0, n, low, mixed); break;
-        }
-        __syncthreads();
-        hc_store_mixed(a, t0, n, mixed);
+    const int32_t t0 = (int32_t)block_y() * HC_TOKEN_TILE;
+    if (t0 >= n_tokens) return;
+    const int32_t left = n_tokens - t0;
+    const int32_t n = left < HC_TOKEN_TILE ? left : HC_TOKEN_TILE;
+    hc_load_low_rank(a, t0, n, low);
+    __syncthreads();
+    switch (a.up.format) {
+        case VM_W8: hc_gate_rows<VM_W8>(a, t0, n, low, mixed); break;
+        case VM_W4: hc_gate_rows<VM_W4>(a, t0, n, low, mixed); break;
+        case VM_F16: hc_gate_rows<VM_F16>(a, t0, n, low, mixed); break;
+        default: hc_gate_rows<VM_F32>(a, t0, n, low, mixed); break;
     }
+    __syncthreads();
+    hc_store_mixed(a, t0, n, mixed);
 }
 
 // Grid (ceil(hc·n_embd / HC_BLOCK), T).

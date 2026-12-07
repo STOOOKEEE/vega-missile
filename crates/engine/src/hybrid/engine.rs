@@ -12,6 +12,7 @@ use missile_model::qwen4::config::PleConfig;
 use missile_model::qwen4::loop_adapter::LoopAdapter;
 use missile_model::qwen4::ple::{gather, TokenWindow};
 use missile_model::tensor::Matrix;
+use rayon::prelude::*;
 
 use super::buffers::Slots;
 use super::exchange::Exchange;
@@ -27,23 +28,37 @@ use crate::placement::Shard;
 const MAX_WORLD: usize = 2;
 /// First `StepInfo.epoch`: the cross-device flags start at 0 and a sum waits for `flag >= epoch`.
 const FIRST_EPOCH: u32 = 1;
-/// Graph keys: one per MTP head call size (one token per sequence), then one per trunk step
-/// size with or without GDN snapshots, since launch grids follow the step size.
+/// Graph keys, since launch grids follow the step size: MTP head calls by row count, with or
+/// without the draft projection, then trunk steps by token count, with or without the
+/// vocabulary head and GDN snapshots.
 const GRAPH_MTP: u64 = 0;
-const GRAPH_TRUNK: u64 = GRAPH_MTP + MAX_SEQS as u64 + 1;
+const GRAPH_TRUNK: u64 = GRAPH_MTP + 2 * (MAX_T as u64 + 1);
 
-fn trunk_graph(t: usize, snapshots: bool) -> u64 {
-    GRAPH_TRUNK + 2 * t as u64 + u64::from(snapshots)
+fn trunk_graph(t: usize, head: bool, snapshots: bool) -> u64 {
+    GRAPH_TRUNK + 4 * t as u64 + 2 * u64::from(head) + u64::from(snapshots)
 }
 
-fn head_graph(b: usize) -> u64 {
-    GRAPH_MTP + b as u64
+fn head_graph(rows: usize, project: bool) -> u64 {
+    GRAPH_MTP + 2 * rows as u64 + u64::from(project)
 }
+
+/// Name of the n-gram embedding table in Qwen4 GGUF files.
+const PLE_TABLE: &str = "per_layer_token_embd.weight";
 
 /// The n-gram table stays in host memory; its rows are gathered per step.
 struct PleHost<'g> {
     table: Matrix<'g>,
     cfg: PleConfig,
+}
+
+impl<'g> PleHost<'g> {
+    /// Maps the table and asks the kernel to load it in the background without read-ahead
+    /// around each row: the rows a step needs are scattered over ~10 GiB.
+    fn load(gguf: &'g GgufModel, cfg: &PleConfig) -> Result<Self> {
+        let tensor = gguf.tensor(PLE_TABLE).with_context(|| format!("missing tensor {PLE_TABLE}"))?;
+        gguf.prefetch_for_random_reads(tensor)?;
+        Ok(Self { table: Matrix::load(gguf, PLE_TABLE)?, cfg: cfg.clone() })
+    }
 }
 
 /// Host side of one sequence.
@@ -140,6 +155,17 @@ pub struct HeadCall {
     pub input: HeadInput,
 }
 
+/// Consecutive tokens of one sequence fed to the MTP head in one call, at consecutive
+/// positions and cache slots from `pos` and `slot`.
+struct HeadSegment {
+    sequence: usize,
+    tokens: Vec<u32>,
+    pos: usize,
+    slot: usize,
+    /// Where each token's `h` comes from.
+    inputs: Vec<HeadInput>,
+}
+
 impl<'g> HybridEngine<'g> {
     /// Loads the model over `gpus` (1 or 2 devices, tensor parallel) for one sequence of
     /// `capacity` tokens.
@@ -166,7 +192,7 @@ impl<'g> HybridEngine<'g> {
             link(&mut shards, arch.n_embd)?;
         }
         let ple = match &arch.ple {
-            Some(p) => Some(PleHost { table: Matrix::load(gguf, "per_layer_token_embd.weight")?, cfg: p.clone() }),
+            Some(p) => Some(PleHost::load(gguf, p)?),
             None => None,
         };
         let sequences = (0..slots.sequences).map(|_| SequenceState::new(ple.as_ref())).collect();
@@ -270,71 +296,107 @@ impl<'g> HybridEngine<'g> {
     /// One MTP head call over one token of each of several sequences; returns the greedy draft
     /// after each.
     pub fn mtp_heads(&mut self, calls: &[HeadCall]) -> Result<Vec<u32>> {
-        let b = calls.len();
-        ensure!((1..=self.slots.sequences).contains(&b), "{b} tokens in an MTP head call");
+        let segments: Vec<HeadSegment> =
+            calls.iter().map(|c| HeadSegment { sequence: c.sequence, tokens: vec![c.token], pos: c.pos, slot: c.slot, inputs: vec![c.input] }).collect();
+        self.mtp_run(&segments, true)?;
+        self.argmax()
+    }
+
+    /// Rows one MTP head call can take: the head's stream-wise projection sees `hc` rows per
+    /// token in a step of at most `MAX_T` rows.
+    fn mtp_rows(&self) -> usize {
+        MAX_T / self.arch.hc
+    }
+
+    /// Runs the MTP head over `segments` (distinct sequences); with `project` its draft
+    /// projection follows and the greedy drafts are readable, otherwise the call only fills the
+    /// head's attention cache.
+    fn mtp_run(&mut self, segments: &[HeadSegment], project: bool) -> Result<()> {
+        let rows: usize = segments.iter().map(|s| s.tokens.len()).sum();
+        let max_rows = self.mtp_rows();
+        ensure!((1..=max_rows).contains(&rows), "{rows} tokens in an MTP head call (1..={max_rows})");
         let mut info = StepInfo::new(self.epoch);
-        let mut sources = Vec::with_capacity(b);
+        let mut sources = Vec::with_capacity(rows);
         let trunk_rows = self.trunk.segments.iter().map(|s| s.first + s.tokens.len()).max().unwrap_or(0);
-        for c in calls {
-            self.check_sequence(c.sequence)?;
-            ensure!(c.slot < self.slots.capacity, "MTP cache of sequence {} full", c.sequence);
-            self.check_token(c.token)?;
-            info.push_segment(c.sequence, c.pos, c.slot, &[c.token])?;
-            sources.push(match c.input {
-                HeadInput::Saved => MtpSource::Saved(c.sequence),
-                HeadInput::Trunk(row) => {
-                    ensure!(row < trunk_rows, "row {row} of a {trunk_rows}-row trunk step");
-                    MtpSource::Trunk(row)
-                }
-                HeadInput::Head => MtpSource::Head(
-                    self.head_sequences.iter().position(|&s| s == c.sequence).with_context(|| format!("sequence {} not in the previous head call", c.sequence))?,
-                ),
-            });
+        for s in segments {
+            self.check_sequence(s.sequence)?;
+            ensure!(s.inputs.len() == s.tokens.len(), "{} inputs for {} MTP tokens", s.inputs.len(), s.tokens.len());
+            ensure!(s.slot + s.tokens.len() <= self.slots.capacity, "MTP cache of sequence {} full", s.sequence);
+            s.tokens.iter().try_for_each(|&t| self.check_token(t))?;
+            info.push_segment(s.sequence, s.pos, s.slot, &s.tokens)?;
+            for &input in &s.inputs {
+                sources.push(self.mtp_source(s.sequence, input, trunk_rows)?);
+            }
         }
         for shard in &mut self.shards {
             shard.upload_mtp_step(&info)?;
             shard.gather_mtp_inputs(&sources)?;
         }
-        run_all(&self.shards, |shard, _| shard.gpu.replay_or_record(head_graph(b), || shard.enqueue_mtp(b)))?;
+        run_all(&self.shards, |shard, _| shard.gpu.replay_or_record(head_graph(rows, project), || shard.enqueue_mtp(rows, project)))?;
         for shard in &self.shards {
             shard.gpu.synchronize()?;
         }
         self.epoch += 1;
-        self.last_rows = b;
         self.last_head = Head::Draft;
-        self.head_sequences = calls.iter().map(|c| c.sequence).collect();
-        self.argmax()
+        if project {
+            self.last_rows = rows;
+            self.head_sequences = segments.iter().flat_map(|s| std::iter::repeat_n(s.sequence, s.tokens.len())).collect();
+        } else {
+            self.last_rows = 0;
+            self.head_sequences.clear();
+        }
+        Ok(())
+    }
+
+    /// Where the head reads the `h` of a token of `sequence`.
+    fn mtp_source(&self, sequence: usize, input: HeadInput, trunk_rows: usize) -> Result<MtpSource> {
+        Ok(match input {
+            HeadInput::Saved => MtpSource::Saved(sequence),
+            HeadInput::Trunk(row) => {
+                ensure!(row < trunk_rows, "row {row} of a {trunk_rows}-row trunk step");
+                MtpSource::Trunk(row)
+            }
+            HeadInput::Head => MtpSource::Head(
+                self.head_sequences.iter().position(|&s| s == sequence).with_context(|| format!("sequence {sequence} not in the previous head call"))?,
+            ),
+        })
     }
 
     /// Feeds the verified tokens of `sequences` in the last trunk step (their segments after
     /// any rollback, positions `pos - n..pos`) to the MTP head, then keeps the trunk MTP input
-    /// of each sequence's last verified token for its next head call.
+    /// of each sequence's last verified token for its next head call. Consecutive tokens go
+    /// through the head together (up to [`Self::mtp_rows`] per call) and without the draft
+    /// projection: a 64-token prompt chunk costs a few head calls, not 64.
     pub fn mtp_observe(&mut self, sequences: &[usize]) -> Result<()> {
-        let mut rounds: Vec<Vec<HeadCall>> = Vec::new();
+        let max_rows = self.mtp_rows();
+        let mut calls: Vec<Vec<HeadSegment>> = vec![Vec::new()];
+        let mut rows = 0;
         let mut saves = Vec::with_capacity(sequences.len());
         for &seq in sequences {
             let seg = self.trunk.segment(seq)?;
-            let n = seg.tokens.len();
+            let (first, tokens) = (seg.first, seg.tokens.clone());
+            let n = tokens.len();
             let state = &mut self.sequences[seq];
             let first_pos = state.pos - n;
-            let mut call = 0;
-            for (i, &token) in seg.tokens.iter().enumerate() {
-                let pos = first_pos + i;
-                if pos == 0 {
-                    continue;
+            // The first token of a sequence has no previous position to read `h` from.
+            let mut i = usize::from(first_pos == 0);
+            while i < n {
+                if rows == max_rows {
+                    calls.push(Vec::new());
+                    rows = 0;
                 }
-                let input = if i == 0 { HeadInput::Saved } else { HeadInput::Trunk(seg.first + i - 1) };
-                if rounds.len() == call {
-                    rounds.push(Vec::new());
-                }
-                rounds[call].push(HeadCall { sequence: seq, token, pos, slot: state.mtp_slots + call, input });
-                call += 1;
+                let take = (n - i).min(max_rows - rows);
+                let inputs = (i..i + take).map(|j| if j == 0 { HeadInput::Saved } else { HeadInput::Trunk(first + j - 1) }).collect();
+                let call = calls.last_mut().context("no MTP call to fill")?;
+                call.push(HeadSegment { sequence: seq, tokens: tokens[i..i + take].to_vec(), pos: first_pos + i, slot: state.mtp_slots, inputs });
+                state.mtp_slots += take;
+                rows += take;
+                i += take;
             }
-            state.mtp_slots += call;
-            saves.push((seq, seg.first + n - 1));
+            saves.push((seq, first + n - 1));
         }
-        for round in &rounds {
-            self.mtp_heads(round)?;
+        for call in calls.iter().filter(|c| !c.is_empty()) {
+            self.mtp_run(call, false)?;
         }
         for shard in &mut self.shards {
             for &(seq, row) in &saves {
@@ -376,6 +438,17 @@ impl<'g> HybridEngine<'g> {
     /// segments of at most `MAX_SNAPSHOTS` tokens are kept, so that [`Self::rollback`] can drop
     /// a rejected tail.
     pub fn step(&mut self, segments: &[SegmentInput], snapshots: bool) -> Result<()> {
+        self.run_trunk(segments, true, snapshots)
+    }
+
+    /// [`Self::step`] for prompt chunks whose next token nobody needs: the vocabulary
+    /// projection is skipped, so the step has no logits, greedy ids or candidates (the MTP head
+    /// can still observe it).
+    pub fn prefill_step(&mut self, segments: &[SegmentInput]) -> Result<()> {
+        self.run_trunk(segments, false, false)
+    }
+
+    fn run_trunk(&mut self, segments: &[SegmentInput], head: bool, snapshots: bool) -> Result<()> {
         let mut info = StepInfo::new(self.epoch);
         for seg in segments {
             self.check_sequence(seg.sequence)?;
@@ -391,7 +464,7 @@ impl<'g> HybridEngine<'g> {
         for shard in &mut self.shards {
             shard.upload_step(&info, rows.as_deref())?;
         }
-        run_all(&self.shards, |shard, _| shard.gpu.replay_or_record(trunk_graph(t, snapshots), || shard.enqueue(t, snapshots)))?;
+        run_all(&self.shards, |shard, _| shard.gpu.replay_or_record(trunk_graph(t, head, snapshots), || shard.enqueue(t, head, snapshots)))?;
         for shard in &self.shards {
             shard.gpu.synchronize()?;
         }
@@ -403,7 +476,7 @@ impl<'g> HybridEngine<'g> {
             first += seg.tokens.len();
         }
         self.epoch += 1;
-        self.last_rows = t;
+        self.last_rows = if head { t } else { 0 };
         self.last_head = Head::Full;
         Ok(())
     }
@@ -480,22 +553,20 @@ impl<'g> HybridEngine<'g> {
         Ok(())
     }
 
-    /// `[T][embed_dim]` n-gram rows gathered on the host (each sequence's window advances).
+    /// `[T][embed_dim]` n-gram rows gathered on the host (each sequence's window advances). The
+    /// rows of a step are read in parallel: each one may fault in pages of the mapped table.
     fn ple_rows(&mut self, segments: &[SegmentInput]) -> Result<Option<Vec<f32>>> {
         let Some(ple) = self.ple.as_ref() else { return Ok(None) };
-        let dim = ple.cfg.embed_dim();
-        let mut rows = Vec::with_capacity(MAX_T * dim);
+        let mut contexts = Vec::with_capacity(MAX_T);
         for seg in segments {
             let state = &mut self.sequences[seg.sequence];
             let window = state.window.as_mut().context("sequence without an n-gram window")?;
             state.window_before = Some(window.clone());
-            for &tok in seg.tokens {
-                let context = window.push(&ple.cfg, tok);
-                let first = rows.len();
-                rows.resize(first + dim, 0.0);
-                gather(&ple.table, &ple.cfg, &context, &mut rows[first..])?;
-            }
+            contexts.extend(seg.tokens.iter().map(|&tok| window.push(&ple.cfg, tok)));
         }
+        let dim = ple.cfg.embed_dim();
+        let mut rows = vec![0.0; contexts.len() * dim];
+        rows.par_chunks_mut(dim).zip(contexts.par_iter()).try_for_each(|(out, context)| gather(&ple.table, &ple.cfg, context, out))?;
         Ok(Some(rows))
     }
 }

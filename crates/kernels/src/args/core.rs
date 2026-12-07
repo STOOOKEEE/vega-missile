@@ -37,10 +37,14 @@ pub const TOPK_BLOCK: u32 = 256;
 pub const TOPK_CHUNK: usize = 4096;
 pub const TOPK_MAX_PARTS: usize = 64;
 pub const TOPK_MAX_K: usize = 64;
-/// Limits of `vm_hc_up_mix`: `up.cols`, `hc`, and channels per block.
+/// Limits of `vm_hc_up_mix`: `up.cols`, `hc`, channels per block, and tokens per block (its
+/// low-rank inputs and gates sit in LDS together); its block size. Same values as in
+/// `kernels/hyper.hip`.
 pub const HC_MAX_RANK: usize = 384;
 pub const HC_MAX_STREAMS: usize = 4;
 pub const HC_CHANNELS: usize = 32;
+pub const HC_TOKEN_TILE: u32 = 8;
+const HC_MIX_BLOCK: u32 = 1024;
 
 const ELEMENTWISE_BLOCK_DIMS: [u32; 3] = [ELEMENTWISE_BLOCK, 1, 1];
 
@@ -352,7 +356,10 @@ impl Kernel for EmbedArgs {
 impl Kernel for HcUpMixArgs {
     const NAME: &'static str = "vm_hc_up_mix";
     fn launch_dims(&self) -> LaunchDims {
-        ([blocks(self.n_embd, HC_CHANNELS), 1, 1], ELEMENTWISE_BLOCK_DIMS)
+        self.launch_dims_for(MAX_T)
+    }
+    fn launch_dims_for(&self, tokens: usize) -> LaunchDims {
+        ([blocks(self.n_embd, HC_CHANNELS), token_grid(tokens).div_ceil(HC_TOKEN_TILE), 1], [HC_MIX_BLOCK, 1, 1])
     }
 }
 

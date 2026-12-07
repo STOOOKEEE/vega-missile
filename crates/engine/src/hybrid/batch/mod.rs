@@ -121,8 +121,13 @@ impl<'s> Batch<'s> {
         }
         let segments: Vec<SegmentInput> = plan.iter().map(|p| SegmentInput { sequence: p.slot, tokens: &p.tokens }).collect();
         let snapshots = plan.iter().any(|p| p.drafts.as_ref().is_some_and(|d| !d.is_empty()));
-        engine.step(&segments, snapshots)?;
-        let outputs = self.read_outputs(engine, &plan)?;
+        let outputs = if self.needs_outputs(&plan) {
+            engine.step(&segments, snapshots)?;
+            self.read_outputs(engine, &plan)?
+        } else {
+            engine.prefill_step(&segments)?;
+            Outputs { argmax: None, candidates: None }
+        };
 
         let mut observe = Vec::with_capacity(plan.len());
         let mut row = 0;
@@ -155,6 +160,12 @@ impl<'s> Batch<'s> {
             engine.mtp_observe(&observe)?;
         }
         Ok(finished)
+    }
+
+    /// Whether some sequence reads this step's outputs: a decoding sequence, or a prompt whose
+    /// last chunk is in the step. Otherwise the step skips the vocabulary projection.
+    fn needs_outputs(&self, plan: &[Planned]) -> bool {
+        plan.iter().any(|p| p.drafts.is_some() || self.slots[p.slot].as_ref().is_some_and(|a| a.prompt_left().len() == p.tokens.len()))
     }
 
     /// Decoding sequences with no position left end with `Length`.

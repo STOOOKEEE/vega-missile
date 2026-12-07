@@ -226,3 +226,23 @@ Les entrées précédentes de ce journal gardent l'ancien nom (`opti`).
 - DNS du conteneur hérité de Tailscale (`100.100.100.100`) : apt bloqué ; DNS de la box.
 - Les tests de kernels compilent l'émulateur avec `clang++` : `CXX=/opt/rocm/llvm/bin/clang++` dans le conteneur.
 - Copie des modèles depuis le Mac : le rsync de macOS ne connaît pas `--append-verify` et sa comparaison par blocs saturait le CPU ; suite envoyée en flux SSH puis vérifiée par SHA-256.
+
+## 2026-12-07 — Corrections de l'audit : PLE sur plusieurs cœurs, tête sautée en prefill, MTP groupé
+
+**Quoi.** Trois corrections du moteur GPU, mesurées sur une MI50 (slot PCIe 3.0 x4), prompt de 4096 tokens :
+- Table PLE (10,7 Gio, pas 4,9 comme la doc le disait) : `GgufModel::prefetch_for_random_reads` (`madvise` RANDOM + WILLNEED) au chargement, lignes d'un pas lues et déquantifiées en parallèle (rayon).
+- `HybridEngine::prefill_step` : un pas sans la projection sur le vocabulaire (248K lignes, top-k compris) ; le lot ne la demande que si une séquence décode ou si un prompt se termine dans le pas.
+- `mtp_observe` : jusqu'à `MAX_T / hc` tokens consécutifs d'une séquence par appel de la tête MTP (16 pour Qwen4, au lieu d'un appel par token), sans projection des brouillons ; copies des entrées `h` regroupées par suite de lignes.
+
+Lecture du prompt 88,9 → 175 tok/s (168 avec MTP) ; décodage MTP k=2 71,9 → 82,1 tok/s, et 73,7 → 90,3 avec `--draft-vocab 32768` ; sans MTP inchangé (49-50) ; 4 requêtes : 10 → 18,3 tok/s au total. Mêmes réponses et mêmes brouillons acceptés.
+
+**Pourquoi.** Audit externe et profil `rocprofv3` : la carte attendait l'hôte les deux tiers du temps en prefill (un seul cœur à 90 % et ~390 Mo/s lus sur le NVMe pour la table PLE), la tête de sortie tournait sur les 64 lignes de chaque morceau de prompt alors qu'une seule sert, et la tête MTP faisait 64 appels séquentiels par morceau.
+
+**Cheminement.**
+- Garder la table PLE en RAM anonyme (copie de 10,7 Gio) aurait garanti l'absence de lecture disque mais pris la moitié de la RAM du conteneur ; le cache de pages suffit une fois le conteneur à 18 Go, et le parallélisme masque les lectures restantes.
+- Tête sautée : la lecture du résidu (`head_input`) reste, car la tête MTP de Qwen3.8 lit sa sortie normalisée.
+- MTP groupé : les tampons de la tête passent de `sequences` à `MAX_T / hc` lignes ; une séquence n'apparaît qu'une fois par appel (règle de `StepInfo`), ses tokens restants partent dans l'appel suivant.
+
+**Bugs & fix.**
+- Le petit modèle aléatoire s'écarte de la référence CPU dès le 3e token sur un prompt de 127 tokens, avec l'ancien binaire comme avec le nouveau (activations arrondies sur 8 bits, sorties presque à égalité) ; le prompt court reste identique, et les suites émulées comparent les logits avec tolérance. Hypothèse, non prouvée.
+- Une compilation de `llama.cpp` lancée en même temps dans le conteneur a divisé par deux une mesure de prefill de l'ancien binaire (42 contre 86 tok/s, MTP + vocabulaire réduit) : mesure écartée, les compilations passent désormais en `nice -n 19` et toute commande GPU par `flock /tmp/gpu.lock`.

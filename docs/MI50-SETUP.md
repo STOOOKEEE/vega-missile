@@ -4,15 +4,17 @@ Premier essai réel le 7 décembre 2026 sur **une** MI50 (la 2e viendra avec le 
 
 ## 1. Matériel et BIOS
 
-- Carte mère actuelle : **ASUS ROG Strix B550-F**, Ryzen 9 5900X, 32 Go DDR4 non ECC (les RDIMM du X99 ne marchent pas sur AM4). Un seul slot x16 relié au CPU (PCIe 4.0) ; le 2e grand slot est câblé x4 par le chipset. La MI50 du 1er slot tourne en PCIe 4.0 x16.
-- Le 5900X n'a pas de puce graphique : la carte ne démarre pas sans carte graphique (vérifié avec une MI50 seule). La GT 710 reste branchée ; avec 2 MI50, elle passera sur une rallonge x1.
+- Carte mère actuelle : **ASUS ROG Strix B550-F**, Ryzen 9 5900X, 32 Go DDR4 non ECC (les RDIMM du X99 ne marchent pas sur AM4). Un seul slot x16 relié au CPU (PCIe 4.0) ; le 2e grand slot passe par le chipset en **PCIe 3.0 x4** (mesuré). Attention : le lien affiché par la MI50 elle-même (`current_link_speed` du GPU) est celui de son pont PCIe interne, toujours 16 GT/s x16 ; le vrai lien du slot se lit sur le port amont de la carte (`readlink -f /sys/bus/pci/devices/<gpu>` puis le 3e pont avant le GPU).
+- Démarrage sans carte d'affichage : vérifié le 7 décembre avec une MI50 seule, une fois « Wait For F1 If Error » désactivé et CSM désactivé (démarrage UEFI). La GT 710 n'est plus nécessaire.
+- Alimentation : **Corsair RM850x seule**, avec ses propres câbles. 2 MI50 (178 W chacune) + 5900X ≈ 560 W en continu ; un câble PCIe à deux prises 6+2 par carte suffit. Ne jamais brancher des câbles modulaires d'une autre alimentation (des câbles Radix sur la Corsair l'ont mise en protection : rien ne démarrait).
 - BIOS : SVM, IOMMU, « Restore AC Power Loss » sur Power On. **Above 4G Decoding** (et Re-Size BAR sur Auto, CSM désactivé) est indispensable pour le tensor parallelism : sans lui, la fenêtre mémoire de la MI50 reste à 256 Mo (`lspci -vv` : `BAR 0: current size: 256MB`) et le P2P est impossible. Sur X99 en plus, MMIOH Base sous 16 TiB (source : JeanP00l, DByte308). `missile` refuse le tensor parallelism si `hipDeviceCanAccessPeer` répond non.
-- Refroidissement : les MI50 sont passives. Le ventilateur de la carte est sur CHA_FAN3 (canal 4 du `nct6798`) et suit la température de jonction de la MI50 via le service `vm-fan-control` sur l'hôte : 32 % (≈ 1800 tr/min) jusqu'à 45 °C, 100 % à 85 °C, 100 % si un capteur ne répond plus. Ce ventilateur cale à 25 % et ne redémarre pas sous 30 %.
+- Refroidissement : les MI50 sont passives, chacune a son ventilateur. Le service `vm-fan-control` de l'hôte pilote les canaux 3 et 4 du `nct6798` (4 = CHA_FAN3 ; 3 identifié par sa vitesse, 1 810 tr/min à 32 % comme l'autre) d'après la MI50 la plus chaude : 32 % (≈ 1 800 tr/min) jusqu'à 70 °C de jonction et 75 °C de HBM, 100 % à 95 °C et 90 °C, 100 % si un capteur ne répond plus ou si un canal est vide. Ce ventilateur cale à 25 % et ne redémarre pas sous 30 %. Limites de la carte : 105 °C jonction, 94 °C HBM.
+- Gardien thermique : service `gpu-guard` de l'hôte (`/usr/local/sbin/gpu-guard`, activé au démarrage). Il note toutes les 10 s la température, la puissance et la vitesse des ventilateurs dans `/var/log/gpu-guard.log`, et arrête `missile`, `llama-*` et `llmx` à 97 °C de jonction ou 88 °C de HBM.
 - Puissance : le BIOS de cette MI50 la limite à 178 W (`power1_cap_max`), 125 W mesurés en génération.
 
 ## 2. Système
 
-- **Proxmox** : le passthrough d'une Vega 20 vers une VM souffre du reset bug et rend le P2P incertain. On utilise un **conteneur LXC** non privilégié (`ia`, n° 130, Ubuntu 24.04) qui reçoit `/dev/kfd`, le `renderD` et le `card` de chaque MI50 (`pct set 130 --dev0 /dev/kfd,gid=993 --dev1 /dev/dri/renderD129,gid=993 --dev2 /dev/dri/card2,gid=44`). Système sur le SSD, modèles dans `/models` (volume sur le NVMe).
+- **Proxmox** : le passthrough d'une Vega 20 vers une VM souffre du reset bug et rend le P2P incertain. On utilise un **conteneur LXC** non privilégié (`ia`, n° 130, Ubuntu 24.04) qui reçoit `/dev/kfd`, le `renderD` et le `card` de chaque MI50 (`pct set 130 --dev0 /dev/kfd,gid=993 --dev1 /dev/dri/renderD128,gid=993 --dev2 /dev/dri/card0,gid=44`). Ces noms changent quand on ajoute, enlève ou déplace une carte (`ls -l /dev/dri/by-path` sur l'hôte) : sans le bon nom, le conteneur ne démarre pas. Système sur le SSD, modèles dans `/models` (volume sur le NVMe).
 - **DNS du conteneur** : par défaut il copie celui de l'hôte, qui est le DNS Tailscale (`100.100.100.100`), injoignable depuis le conteneur : `pct set 130 --nameserver "192.168.1.254 1.1.1.1"`.
 - **ROCm 7.2.4** (`amdgpu-install --no-dkms`, puis seulement `rocm-hip-runtime rocminfo rocm-smi-lib rocm-llvm`) : la MI50 est reconnue sans `HSA_OVERRIDE_GFX_VERSION`. Le pilote noyau est celui de Proxmox.
 - Vérifier : `rocminfo | grep gfx906` et `rocm-smi`.
@@ -52,4 +54,4 @@ Mesuré sur une MI50 (7 décembre 2026, voir `RESEARCH.md` §12) : 53 à 55 tok/
 ## 6. Mémoire
 
 - `--context` réserve le cache des 10 couches QSA et de l'indexeur (32K par défaut) : environ 0,4 Go par carte à 32K en TP 2.
-- La table n-gram reste en RAM hôte (mmap du GGUF) : 4,9 Go en IQ4_NL (ggml-org Q4_K_M), 21,8 Go en Q8_0 (mxxm-t).
+- La table n-gram reste en RAM hôte (mmap du GGUF) : **10,7 Gio** en IQ4_NL (ggml-org Q4_K_M), 21,8 Go en Q8_0 (mxxm-t). Le moteur la fait charger en arrière-plan au démarrage (`madvise`) ; pour qu'elle reste en cache, le conteneur doit avoir de la marge au-delà (18 Go pour le Q4_K_M). Avec 12 Go, elle était relue depuis le NVMe à chaque prompt (~390 Mo/s, un cœur à 90 %) et la carte attendait l'hôte les deux tiers du temps.
