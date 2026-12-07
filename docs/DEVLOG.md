@@ -285,3 +285,19 @@ Lecture du prompt 88,9 → 175 tok/s (168 avec MTP) ; décodage MTP k=2 71,9 →
 **Bugs & fix.**
 - `flock /tmp/gpu.lock` en root échoue (`/tmp` protège les fichiers d'un autre utilisateur) : prendre le verrou avec `runuser -u armand`.
 - `llmx serve` avertit si son fichier de clés est lisible par d'autres : propriétaire `armand`, mode 600.
+
+## 2026-12-07 — llmx réglé, modèle OBLITERATED cuit en service
+
+**Quoi.** Réglage de `llmx` sur une MI50 (lookup + MTP à 6 brouillons, `--ubatch 2048`, `--max-seqs 8`) et mise en service d'un Qwen4-35B-A3B OBLITERATED « cuit » aux types exacts de notre Q4_K_M par le nouvel outil `scripts/bake_gguf_patch.py`.
+
+**Pourquoi.** Armand veut un modèle sans refus et le meilleur débit de `llmx` sur sa carte. `llmx` et llama.cpp n'ont pas `--patch` : il faut un GGUF complet. Le garder aux types de la base garde la taille (30,6 Gio, tient sur la carte) et la vitesse.
+
+**Cheminement.**
+- Réglage (17 configurations, sorties gloutonnes identiques) : `lookup` devant le MTP vaut +56 % sur l'édition de code (188 contre 119 tok/s) et rien sur le texte libre ; MTP seul plafonne à 2 brouillons ; `--ubatch 4096` manque de mémoire, `--passes 2` demande deux cartes.
+- Fichier abliterated : écarté le Q4_K_M d'OBLITERATED (parties denses en Q4_K, moins précis) et un fichier avec leurs tenseurs Q8_0 tels quels (plus gros, `ffn_down_exps` plus lents). Retenu : 69 tenseurs déjà en Q8_0 dans la base copiés tels quels, 34 `ffn_down_exps` requantifiés en Q4_K par `ggml_quantize_chunk` de libggml (ctypes, sans imatrix, comme ggml-org). Contrôle sur les tenseurs d'origine : 7,31 % d'erreur contre 7,33 % pour ggml-org.
+- Perplexité à précision égale (`llmx perplexity`, 5 textes) : neutre sur code et maths, +0,014 à +0,021 nat sur la prose. Le −0,021 sur le code de §9 venait donc du Q8_0, pas de l'ablation. Refus levés sur les 3 demandes testées.
+
+**Bugs & fix.**
+- Liens symboliques vers les parties inchangées abandonnés : un moteur qui résout le lien trouverait les autres parties de la base. Toutes les parties sont copiées.
+- Place disque : `tune2fs -m 0` bloque sur le volume monté par le conteneur ; le patch (10,6 Go) a été déplacé sur le disque système, avec un lien à son ancienne place.
+- Réponses vides au test de refus : la réflexion de Qwen4 mangeait les 400 tokens ; `chat_template_kwargs: {"enable_thinking": false}` la coupe.

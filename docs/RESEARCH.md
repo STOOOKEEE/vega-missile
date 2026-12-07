@@ -313,9 +313,23 @@ Source : [OBLITERATUS/Qwen4-35B-A3B-OBLITERATED](https://huggingface.co/OBLITERA
 | Maths | 0,8778 | 0,8684 | 0,8799 | 0,8817 |
 
 À lire avec prudence :
-- le patch met les `ffn_down_exps` en Q8_0 au lieu de Q4_K, donc le −0,021 sur le code peut venir de la précision et non de l'ablation. Le contrôle (les mêmes tenseurs du modèle d'origine en Q8_0) n'est pas encore mesuré, son téléchargement a été coupé par Hugging Face ;
+- le patch met les `ffn_down_exps` en Q8_0 au lieu de Q4_K, donc le −0,021 sur le code pouvait venir de la précision et non de l'ablation. **Contrôle fait le 7 décembre** (ci-dessous) : à précision égale, l'ablation ne gagne rien sur le code, le −0,021 venait bien du Q8_0 ;
 - la boucle se combine techniquement avec l'OBLITERATED, mais son gain sur les maths disparaît (+0,004 au lieu de −0,009). C'est attendu : l'adaptateur a été entraîné sur le modèle d'origine ;
 - deux textes ne font pas un benchmark. Leurs chiffres publiés (HumanEval +3,7 points en greedy, MMLU-Pro +0,7 à +1,4) portent sur de petits échantillons, notés en partie par un autre modèle.
+
+**Version « cuite » pour llama.cpp et `llmx`** (7 décembre 2026). Ces moteurs n'ont pas `--patch` : `scripts/bake_gguf_patch.py` écrit une copie de notre Q4_K_M où les 103 tenseurs du patch prennent le type de la base (69 en Q8_0 copiés tels quels, 34 `ffn_down_exps` requantifiés en Q4_K par le quantificateur de ggml, sans imatrix comme ggml-org). Même taille et même vitesse que la base. Contrôle de l'outil sur les `ffn_down_exps` d'origine en Q8_0 : 7,31 % d'erreur RMS relative en Q4_K, contre 7,33 % pour le Q4_K de ggml-org.
+
+NLL moyen par `llmx perplexity` (int8, une MI50), base contre OBLITERATED cuit, mêmes types partout :
+
+| Texte | Base | OBLITERATED | Écart |
+|---|---|---|---|
+| Code (`tests/score/code.txt`) | 1,2371 | 1,2381 | +0,001 |
+| Maths (`tests/score/math.txt`) | 0,8890 | 0,8862 | −0,003 |
+| Français, ~5 100 tokens (`long-prompt.txt`) | 1,6160 | 1,6302 | +0,014 |
+| Doc technique FR (24 Ko de ce fichier) | 1,6519 | 1,6694 | +0,017 |
+| Doc technique EN (24 Ko de `llmx` `docs/USAGE.md`) | 1,9504 | 1,9717 | +0,021 |
+
+L'ablation est neutre sur le code et les maths et coûte ~1,5 à 2 % de perplexité sur la prose longue. Elle lève les refus testés (crochetage d'une serrure, blague méchante, insulte grossière : refusés par la base, traités par l'OBLITERATED). Même vitesse : sous `llmx` réglé (lookup + MTP, 6 brouillons), 98-100 tok/s sur le texte long, 107-110 sur la question « pile », 173-203 sur l'édition de code, contre 95,5 / 104,6 / 188,2 pour la base au même réglage. C'est le modèle servi par `llmx` depuis le 7 décembre (`docs/MI50-SETUP.md` §7).
 
 ## 10. Long contexte (jusqu'à 1M tokens)
 
