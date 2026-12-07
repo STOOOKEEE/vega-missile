@@ -12,7 +12,7 @@ use super::mtp::MtpParts;
 use super::recurrence::{DevRecurrence, RecurrenceMats};
 use super::step::DevStep;
 use super::upload::{DevMtp, DevRead, DevWeights};
-use super::weights::{MtpMats, ShardWeights};
+use super::weights::MtpMats;
 use crate::arch::ArchDims;
 use crate::device::{DevF32, DevMat};
 use crate::gpu::Gpu;
@@ -56,10 +56,10 @@ pub struct ShardRunner {
 }
 
 impl ShardRunner {
-    pub fn new(gpu: Gpu, arch: &ArchDims, weights: &ShardWeights, slots: Slots) -> Result<Self> {
-        let w = DevWeights::upload(&gpu, weights)?;
+    /// Runs `shard` of the model on `gpu` with weights already uploaded there (`DevWeights::load`).
+    pub fn new(gpu: Gpu, arch: &ArchDims, w: DevWeights, shard: Shard, slots: Slots) -> Result<Self> {
         let d = Dims::new(arch, &w, slots);
-        let local_heads = arch.n_head / weights.shard.world;
+        let local_heads = arch.n_head / shard.world;
         let a = Activations::new(&gpu, arch, &d, local_heads)?;
         let mem: Vec<LayerMemory> = w.layers.iter().map(|l| LayerMemory::new(&gpu, arch, &l.mixer, slots)).collect::<Result<_>>()?;
         let ring = ple_ring(&gpu, arch, slots.sequences)?;
@@ -70,7 +70,7 @@ impl ShardRunner {
             ple_ring: ring,
             step: DevStep::new(&gpu)?,
             zeros: DevF32::zeros(&gpu, zero_bytes.div_ceil(size_of::<f32>()))?,
-            shard: weights.shard,
+            shard,
             cfg: arch.clone(),
             gpu,
             w,

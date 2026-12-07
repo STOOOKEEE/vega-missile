@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use missile_engine::arch::ArchDims;
-use missile_engine::hybrid::weights::{FfnMats, MixerMats, ReadMats, ShardWeights};
+use missile_engine::hybrid::weights::{FfnMats, LayerMats, MixerMats, ReadMats, ShardHead};
 use missile_engine::placement::Shard;
 use missile_gguf::GgufModel;
 
@@ -16,37 +16,37 @@ fn fixture(relative: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn load(path: &Path) -> (ArchDims, ShardWeights) {
+/// The host-side head and every layer of `path` as one shard.
+fn load(path: &Path) -> (ArchDims, ShardHead, Vec<LayerMats>) {
     let gguf = GgufModel::open_single(path).expect("open");
     let arch = ArchDims::from_gguf(&gguf).expect("architecture");
-    let w = ShardWeights::load(&gguf, &arch, Shard::SINGLE, arch.vocab).expect("load");
-    assert_eq!(w.layers.len(), arch.n_layer);
-    assert_eq!(w.output.rows, arch.vocab);
-    assert!(w.bytes() > 0);
-    let MixerMats::Linear(gdn) = &w.layers[0].mixer else { panic!("layer 0 is GDN") };
+    let head = ShardHead::load(&gguf, &arch, Shard::SINGLE, arch.vocab).expect("head");
+    let layers: Vec<LayerMats> = (0..arch.n_layer).map(|il| LayerMats::load(&gguf, &arch, Shard::SINGLE, il).expect("layer")).collect();
+    assert_eq!(head.output.rows, arch.vocab);
+    let MixerMats::Linear(gdn) = &layers[0].mixer else { panic!("layer 0 is GDN") };
     assert_eq!(gdn.qkvz.rows, arch.gdn.conv_channels() + arch.gdn.v_heads * arch.gdn.v_dim);
     assert_eq!(gdn.conv.len(), arch.gdn.conv_channels() * arch.gdn.conv_kernel);
-    (arch, w)
+    (arch, head, layers)
 }
 
 #[test]
 fn tiny_qwen4_loads_as_one_shard() {
     let Some(path) = fixture("tiny-qwen4/tiny-qwen4-q8_0.gguf") else { return };
-    let (arch, w) = load(&path);
-    let FfnMats::Moe(moe) = &w.layers[0].ffn else { panic!("Qwen4 layers are MoE") };
+    let (arch, _, layers) = load(&path);
+    let FfnMats::Moe(moe) = &layers[0].ffn else { panic!("Qwen4 layers are MoE") };
     assert_eq!(moe.router.rows, arch.moe.expect("experts").n_expert + 1);
-    assert!(matches!(w.layers[0].attn_read, ReadMats::Gated(_)));
-    assert!(w.layers[arch.ple.as_ref().expect("ple").layer].ple.is_some());
+    assert!(matches!(layers[0].attn_read, ReadMats::Gated(_)));
+    assert!(layers[arch.ple.as_ref().expect("ple").layer].ple.is_some());
 }
 
 #[test]
 fn tiny_qwen35_loads_as_one_shard() {
     let Some(path) = fixture("tiny-qwen35/tiny-qwen35-q8_0.gguf") else { return };
-    let (arch, w) = load(&path);
-    let FfnMats::Dense(ffn) = &w.layers[0].ffn else { panic!("Qwen3.5 layers are dense") };
+    let (arch, head, layers) = load(&path);
+    let FfnMats::Dense(ffn) = &layers[0].ffn else { panic!("Qwen3.5 layers are dense") };
     assert_eq!(ffn.local_width, arch.ffn);
-    assert!(matches!(w.head_read, ReadMats::Norm(_)));
+    assert!(matches!(head.head_read, ReadMats::Norm(_)));
     let attention = arch.layers.iter().position(|&m| m == missile_engine::arch::Mixer::Attention).expect("an attention layer");
-    let MixerMats::Attention(at) = &w.layers[attention].mixer else { panic!("layer {attention} is attention") };
+    let MixerMats::Attention(at) = &layers[attention].mixer else { panic!("layer {attention} is attention") };
     assert!(at.indexer.is_none());
 }

@@ -17,7 +17,8 @@ use super::buffers::Slots;
 use super::exchange::Exchange;
 use super::recurrence::RecurrenceMats;
 use super::shard::{Head, MtpSource, ShardRunner};
-use super::weights::{MtpMats, ShardWeights};
+use super::upload::DevWeights;
+use super::weights::MtpMats;
 use crate::arch::ArchDims;
 use crate::gpu::Gpu;
 use crate::placement::Shard;
@@ -157,8 +158,9 @@ impl<'g> HybridEngine<'g> {
         let mut shards = Vec::with_capacity(world);
         for (rank, gpu) in gpus.into_iter().enumerate() {
             let draft = draft_vocab.unwrap_or(arch.vocab);
-            let weights = ShardWeights::load(gguf, &arch, Shard::new(rank, world)?, draft).with_context(|| format!("shard {rank}"))?;
-            shards.push(ShardRunner::new(gpu, &arch, &weights, slots)?);
+            let shard = Shard::new(rank, world)?;
+            let weights = DevWeights::load(&gpu, gguf, &arch, shard, draft).with_context(|| format!("shard {rank}"))?;
+            shards.push(ShardRunner::new(gpu, &arch, weights, shard, slots)?);
         }
         if world == MAX_WORLD {
             link(&mut shards, arch.n_embd)?;

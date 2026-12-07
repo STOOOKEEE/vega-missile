@@ -366,3 +366,18 @@ Le coût fixe se partage aussi entre les B séquences : c'est lui qui rend le ba
 
 **Mémoire par séquence et par carte (TP 2, calculée)** : états GDN 30 Mio + **instantanés 240 Mio** (8 états par couche pour le retour arrière) + anneaux ~40 Mio, plus ~11 Kio par token de contexte (K/V et blocs de l'indexeur des 10 couches QSA). Exemple : 8 séquences × 32K = ~5 Gio par carte. Le moteur affiche au chargement la part réellement réservée (`sequence_bytes`). Les instantanés pourraient être partagés entre séquences si besoin de place (une seule vérification à la fois par séquence, mais toutes dans le même pas : non fait).
 
+
+## 12. Premières mesures sur une vraie MI50 (7 décembre 2026)
+
+Une seule MI50 32 Go en PCIe 4.0 x16 (Ryzen 9 5900X, conteneur LXC, ROCm 7.2.4), Qwen4-35B-A3B Q4_K_M de ggml-org, 32K de contexte, une séquence. `missile bench`, prompt synthétique.
+
+| | Lecture du prompt | Génération |
+|---|---|---|
+| Sans brouillon (512 tokens de prompt) | 62,6 tok/s | 53,6 tok/s |
+| Sans brouillon (2048 tokens générés) | — | 52,6 tok/s |
+| MTP k=2 | 60,7 tok/s | 86,5 tok/s (2,98 tokens/passe) |
+
+- **Exactitude** : le petit Qwen4 de test donne les mêmes 24 tokens sur la carte que la référence CPU ; le vrai modèle répond juste.
+- **La carte n'attend pas** : 100 % d'occupation, mémoire à 1000 MHz, cœur à 1800 MHz, 125 W (limite du BIOS de la carte : 178 W), jonction sous 40 °C avec le ventilateur forcé. Les 18 ms par token sont donc passés dans nos kernels, loin du plafond de bande passante (~4 ms pour ~3,3 Go lus par token). À profiler kernel par kernel (`rocprofv3 --kernel-trace --stats`).
+- **Lecture du prompt** : ~15 ms par token, presque autant qu'en génération, alors qu'un pas de 64 tokens devrait lire les poids une fois pour les 64. Piste principale : les experts du MoE encore traités token par token en prefill (MoE groupé par expert pas encore fait).
+- L'acceptation MTP (85/86) est gonflée par le prompt synthétique, très régulier ; sur du vrai texte, la référence CPU mesurait 2,2 à 2,7 tokens par passe (§5.1).

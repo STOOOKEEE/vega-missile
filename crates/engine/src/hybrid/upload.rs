@@ -1,10 +1,13 @@
 //! Shard weights uploaded to their device.
 
 use anyhow::Result;
+use missile_gguf::GgufModel;
 
-use super::weights::{AttnMats, FfnMats, GdnMats, HyperMats, IndexerMats, LayerMats, MixerMats, MoeMats, MtpMats, PleMats, ReadMats, ShardWeights, SwigluMats};
+use super::weights::{AttnMats, FfnMats, GdnMats, HyperMats, IndexerMats, LayerMats, MixerMats, MoeMats, MtpMats, PleMats, ReadMats, ShardHead, SwigluMats};
+use crate::arch::ArchDims;
 use crate::device::{DevF32, DevMat};
 use crate::gpu::Gpu;
+use crate::placement::Shard;
 
 pub struct DevHyper {
     pub norm: DevF32,
@@ -102,14 +105,17 @@ pub struct DevWeights {
 }
 
 impl DevWeights {
-    pub fn upload(gpu: &Gpu, w: &ShardWeights) -> Result<Self> {
-        Ok(Self {
-            embed: DevMat::upload(gpu, &w.embed)?,
-            output: DevMat::upload(gpu, &w.output)?,
-            draft_output: DevMat::upload(gpu, &w.draft_output)?,
-            head_read: DevRead::upload(gpu, &w.head_read)?,
-            layers: w.layers.iter().map(|l| DevLayer::upload(gpu, l)).collect::<Result<_>>()?,
-        })
+    /// Repacks and uploads `shard` of the model: the head, then one layer at a time, so that
+    /// host memory holds the head or a single layer, never the whole model.
+    pub fn load(gpu: &Gpu, m: &GgufModel, arch: &ArchDims, shard: Shard, draft_vocab: usize) -> Result<Self> {
+        let head = ShardHead::load(m, arch, shard, draft_vocab)?;
+        let embed = DevMat::upload(gpu, &head.embed)?;
+        let output = DevMat::upload(gpu, &head.output)?;
+        let draft_output = DevMat::upload(gpu, &head.draft_output)?;
+        let head_read = DevRead::upload(gpu, &head.head_read)?;
+        drop(head);
+        let layers = (0..arch.n_layer).map(|il| DevLayer::upload(gpu, &LayerMats::load(m, arch, shard, il)?)).collect::<Result<_>>()?;
+        Ok(Self { embed, output, draft_output, head_read, layers })
     }
 }
 

@@ -209,3 +209,20 @@ Les entrées précédentes de ce journal gardent l'ancien nom (`opti`).
 - Le nombre de brouillons doit suivre l'acceptation (7 sur du code, 2-3 sur du texte), comme le contrôleur de qwengine.
 
 **Bugs & fix.** Une modification de `safetensors.rs` est d'abord partie dans l'arbre principal (chemin relatif) ; reportée dans la branche et retirée de l'arbre principal, vérifié sans trace.
+
+## 2026-12-07 — Premier essai sur une vraie MI50, chargement couche par couche
+
+**Quoi.** Mise en route sur le serveur : Proxmox déplacé sur une ASUS B550-F (Ryzen 9 5900X, 32 Go), une MI50 en PCIe 4.0 x16, conteneur LXC Ubuntu 24.04 avec ROCm 7.2.4 (runtime HIP et clang seulement). Validés sur la carte : tests du runtime HIP, kernel de test, petit modèle identique à la référence CPU, vrai Qwen4 juste. Premières mesures dans RESEARCH §12 : 53 tok/s en génération, 86 avec MTP k=2, 60 en lecture de prompt. Correctif : `DevWeights::load` convertit et envoie chaque couche avant de passer à la suivante (`ShardHead` + `LayerMats::load`), à la place de `ShardWeights` qui gardait tout le modèle converti en RAM.
+
+**Pourquoi.** Le premier lancement de Qwen4 a été tué faute de mémoire dans le conteneur (12 Go) : le moteur gardait les ~22 Go de poids convertis en RAM avant de les envoyer. Le serveur n'a que 32 Go, partagés avec la VM Debian.
+
+**Cheminement.**
+- Conteneur LXC plutôt que VM : pas de reset bug de la Vega 20, le pilote est celui de l'hôte, le P2P passe par la vraie topologie PCIe.
+- Carte X99 abandonnée : un seul slot x16 utile, comme la B550-F, mais la B550-F donne du PCIe 4.0 et un CPU plus rapide. Les 64 Go de RDIMM ne marchent pas sur AM4.
+- Les fréquences et l'occupation de la carte (100 %, 1000/1800 MHz) montrent que la lenteur vient des kernels, pas d'un réglage d'énergie.
+
+**Bugs & fix.**
+- OOM du conteneur au chargement (vérifié par `dmesg` et `memory.events`) : chargement couche par couche, Qwen4 se charge maintenant en 38 s.
+- DNS du conteneur hérité de Tailscale (`100.100.100.100`) : apt bloqué ; DNS de la box.
+- Les tests de kernels compilent l'émulateur avec `clang++` : `CXX=/opt/rocm/llvm/bin/clang++` dans le conteneur.
+- Copie des modèles depuis le Mac : le rsync de macOS ne connaît pas `--append-verify` et sa comparaison par blocs saturait le CPU ; suite envoyée en flux SSH puis vérifiée par SHA-256.

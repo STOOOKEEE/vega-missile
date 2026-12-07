@@ -1,5 +1,6 @@
 //! Weights of one tensor-parallel shard of a GDN hybrid (Qwen4 `qwen4exp` or Qwen3.8 dense
-//! `qwen35`), repacked to device formats (still in host memory).
+//! `qwen35`), repacked to device formats in host memory: the head and then one layer at a
+//! time, so that a loader can upload each part before repacking the next.
 
 use anyhow::{bail, ensure, Context, Result};
 use missile_gguf::GgufModel;
@@ -143,7 +144,8 @@ impl MtpMats {
     }
 }
 
-pub struct ShardWeights {
+/// The shard's weights outside the layers: embeddings and output head.
+pub struct ShardHead {
     pub shard: Shard,
     /// Full vocabulary (gathered rows), replicated.
     pub embed: DeviceMatrix,
@@ -152,7 +154,6 @@ pub struct ShardWeights {
     /// Local share of the first `draft_vocab` rows: the MTP head drafts only among them.
     pub draft_output: DeviceMatrix,
     pub head_read: ReadMats,
-    pub layers: Vec<LayerMats>,
 }
 
 /// A whole 2-D tensor in device format.
@@ -177,16 +178,13 @@ fn pick<T: Copy>(values: &[T], indices: &[usize]) -> Vec<T> {
     indices.iter().map(|&i| values[i]).collect()
 }
 
-impl ShardWeights {
+impl ShardHead {
     /// `draft_vocab` (a multiple of the world size, at most the vocabulary) bounds the MTP drafts.
     pub fn load(m: &GgufModel, arch: &ArchDims, shard: Shard, draft_vocab: usize) -> Result<Self> {
         placement::check(arch, shard.world)?;
         ensure!(draft_vocab <= arch.vocab && draft_vocab.is_multiple_of(shard.world), "draft vocabulary {draft_vocab}");
         let vocab: Vec<usize> = placement::vocab_part(arch, shard).collect();
         let draft: Vec<usize> = shard.part(draft_vocab).collect();
-        let layers = (0..arch.n_layer)
-            .map(|il| LayerMats::load_kind(m, arch, shard, il, arch.layers[il]).with_context(|| format!("layer {il}")))
-            .collect::<Result<Vec<_>>>()?;
         let output_name = if m.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
         let output = matrix(m, output_name)?;
         let head_read = match arch.family {
@@ -199,22 +197,7 @@ impl ShardWeights {
             draft_output: output.select_rows(&draft),
             output: output.select_rows(&vocab),
             head_read,
-            layers,
         })
-    }
-
-    /// Device bytes of the weights (codes + scales + mins).
-    pub fn bytes(&self) -> usize {
-        let mut total = self.embed.bytes() + self.output.bytes() + self.draft_output.bytes() + self.head_read.bytes();
-        for l in &self.layers {
-            total += l.attn_read.bytes() + l.ffn_read.bytes() + l.ffn.bytes();
-            total += match &l.mixer {
-                MixerMats::Linear(g) => g.qkvz.bytes() + g.beta_alpha.bytes() + g.out.bytes(),
-                MixerMats::Attention(a) => a.qkv.bytes() + a.indexer.as_ref().map_or(0, |i| i.proj.bytes()) + a.out.bytes(),
-            };
-            total += l.ple.as_ref().map_or(0, |p| p.key_value.bytes());
-        }
-        total
     }
 }
 
@@ -237,16 +220,14 @@ impl ReadMats {
             Family::Qwen35 => Self::Norm(load_vector(m, &format!("{p}.{norm}.weight"))?),
         })
     }
-
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Gated(h) => h.down.bytes() + h.up.bytes(),
-            Self::Norm(_) => 0,
-        }
-    }
 }
 
 impl LayerMats {
+    /// Trunk layer `il`, repacked for `shard`.
+    pub fn load(m: &GgufModel, arch: &ArchDims, shard: Shard, il: usize) -> Result<Self> {
+        Self::load_kind(m, arch, shard, il, arch.layers[il]).with_context(|| format!("layer {il}"))
+    }
+
     fn load_kind(m: &GgufModel, arch: &ArchDims, shard: Shard, il: usize, kind: Mixer) -> Result<Self> {
         let p = format!("blk.{il}");
         let mixer = match kind {
@@ -343,10 +324,6 @@ impl SwigluMats {
             local_width: part.len(),
         })
     }
-
-    fn bytes(&self) -> usize {
-        self.gate.bytes() + self.up.bytes() + self.down.bytes()
-    }
 }
 
 impl MoeMats {
@@ -357,15 +334,6 @@ impl MoeMats {
             experts: SwigluMats::load(m, p, "_exps", arch.ffn, shard)?,
             shared: SwigluMats::load(m, p, "_shexp", arch.shared_ffn, shard)?,
         })
-    }
-}
-
-impl FfnMats {
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Moe(moe) => moe.router.bytes() + moe.experts.bytes() + moe.shared.bytes(),
-            Self::Dense(d) => d.bytes(),
-        }
     }
 }
 
