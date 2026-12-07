@@ -391,11 +391,35 @@ Une MI50 dans le slot du bas (PCIe 3.0 x4 par le chipset B550), même modèle, 3
 | Lecture d'un prompt de 4 096 tokens (`bench`) | 88,9 tok/s | **346 tok/s** | 1 066 |
 | Génération sans MTP, prompt court | 63,2 (après les corrections de l'audit) | **74,6 tok/s** | 61,6 |
 | Génération sans MTP, 4K de contexte | 49,3 | **58,8 tok/s** | 58,0 |
-| 4 requêtes à la fois (prompts de 512 compris) | 10,0 | **27,2 tok/s** au total | — |
+| 4 requêtes à la fois (prompts de 512 compris) | 10,0 | 27,2 tok/s au total (6,8 par requête) | — |
+| Génération MTP k=2 (mode du service), vrai texte | — | 61,9 à 72,7 tok/s | **100,7** (question de code, autre prompt) |
+| VRAM | — | 24,3 Go (1 séquence × 32K) ; 28,7 Go (service, 4 × 32K) | 20,8 Go (4K de contexte) |
+| Cache de préfixe sur GPU (2e tour d'une conversation Open WebUI de ~7K tokens) | — | **absent** : tout le prompt est relu (~20 s) | natif (~1 s, chiffre de l'audit, non mesuré ici) |
 | Texte réel (~5 100 tokens) + 160 générés, MTP k=2 | — | 18,1 s (lecture 15,5 s, génération 61,9 tok/s) | — |
+
+Bilan honnête : Vega Missile ne gagne que la génération sans MTP sur un prompt court (+21 %), à égalité dès 4K de contexte ; llama.cpp est devant en lecture du prompt (×3), en MTP (environ −30 %, à remesurer sur le même texte), en mémoire, en batching, et il réutilise le préfixe d'une conversation, ce qui compte le plus pour Open WebUI.
 
 - **Ce qui a compté** (profils `rocprofv3` par kernel) : table PLE lue sur plusieurs cœurs (l'hôte ne freine plus), tête de sortie sautée hors fin de prompt, observation MTP groupée, `vm_gemv` (lignes longues partagées entre les waves d'un bloc, F16 vectorisé), MoE groupé par expert et attention de prefill (`vm_attn_prefill`), `vm_group_norm_quant` et `vm_topk_logits`.
 - **Prefill restant** : la carte travaille 95 % du temps ; MoE groupé 29 %, GEMV des matrices BF16 par paquets de 8 tokens 21 %, GEMM 21 %, `vm_hc_up_mix` 12 %, `vm_gdn_step` 9 %. llama.cpp lit encore 3 fois plus vite.
 - **MTP sur du vrai texte** : 2,0 à 2,2 tokens par passe. Les 2,78 de `bench` viennent de son prompt synthétique (identifiants pseudo-aléatoires sur tout le vocabulaire), non représentatif ; sur 4 096 tokens de ce prompt, la moindre différence d'arrondi fait partir la suite vers des tokens rares et l'acceptation avec `--draft-vocab` tombe à 0. Gain en génération : +23 % à 5K de contexte, nul sur une réponse courte (l'observation du prompt coûte ~5 % de lecture). `--draft-vocab 32768` fait perdre sur du vrai texte (1,98 contre 2,19 tokens par passe ; 68,7 contre 72,7 tok/s) : le service garde le MTP k=2 sans vocabulaire réduit.
-- **Autres moteurs** : rocBLAS de ROCm 7.2.4 n'a plus de kernels gfx906 (ceux de ROCm 6.3.3 copiés pour llama.cpp). Le fork MI50 de llama.cpp et llmx n'acceptent pas ce GGUF (tenseurs HC fusionnés, `ple_conv1d` en BF16).
+- **Autres moteurs** : rocBLAS de ROCm 7.2.4 n'a plus de kernels gfx906 (ceux de ROCm 6.3.3 copiés pour llama.cpp). Le fork MI50 de llama.cpp n'accepte pas ce GGUF (tenseurs HC fusionnés). `llmx` d708f9b le refusait (`ple_conv1d` en BF16), sa version `84a262c6` le lit tel quel.
 - **Températures** : jonction au plus 76 °C, HBM 53 °C, ventilateur à moins de 55 %, aucun arrêt du gardien.
+
+### 12.2 Trois moteurs sur les mêmes textes (7 décembre 2026, après-midi)
+
+Une MI50, même GGUF, glouton, mêmes prompts pour tous : un texte français de ~5 100 tokens (`long-prompt.txt`) puis 160 tokens, et la question « Explique en quelques phrases comment fonctionne une pile en informatique, puis donne un exemple en Python. » (256 tokens). llama.cpp e339c7d, `llmx` main `84a262c6` en int8, Vega Missile `de1bd28`.
+
+| | llama.cpp | llmx int8 | Vega Missile |
+|---|---|---|---|
+| Lecture du texte de ~5 100 tokens | **5,0 s** (1 018 tok/s) | 5,3 s (957) | 14,9 s (343) |
+| Génération après ce texte | 59,4 tok/s | **76,2** | 59,3 |
+| Question courte, sans MTP | 64,4 tok/s | **84,3** | 64,2 |
+| Question courte, MTP 2 brouillons | 84,4 tok/s | **108,6** | 70,8 |
+| Brouillons gardés | 139/232 | 144/222 | 139/232 |
+| 2e tour d'une conversation (attente du 1er token) | **0,50 s** | 2,05 s | 14,08 s |
+| VRAM, une séquence de 32K | **21,2 Go** | 22,8 Go | 25,2 Go |
+| 4 requêtes simultanées, total | 130 tok/s | **188** | 128 |
+
+- À acceptation égale, le MTP rapporte +31 % à llama.cpp, +29 % à `llmx` et +10 % seulement à Vega Missile : le coût du pas de vérification (3 tokens) est à examiner.
+- Les chiffres de Vega Missile ont été pris pendant que d'autres compilations tournaient dans le conteneur (côté hôte peut-être ralenti) ; l'ordre ne change pas.
+- Décision : **`llmx` sert l'API** depuis le 7 décembre (`docs/MI50-SETUP.md` §7) ; Vega Missile reste un projet de recherche, à comparer à `llmx` sur ces mêmes textes.

@@ -270,3 +270,18 @@ Lecture du prompt 88,9 → 175 tok/s (168 avec MTP) ; décodage MTP k=2 71,9 →
 - clang 22 et 23 compilent mal `__builtin_bit_cast(half2, v[j])` sur un élément de vecteur (lisent `v[0]`) : `vm_attn_prefill` passe par un petit helper `attn_half2(int32_t)`.
 - Redémarrage brutal de `pve` à 05:44 pendant les mesures, carte au repos (16 W) : au démarrage suivant, « Previous system reset reason: an uncorrected error caused a data fabric sync flood event » et un Machine Check non corrigé du CPU (banque 5). Hypothèses non vérifiées : 4 barrettes de 8 Go en D.O.C.P 3200, ou le réglage « Power Supply Idle Control » des Ryzen ; voir `docs/MI50-SETUP.md`.
 - Avec les nouveaux ordres de sommation, les réponses gloutonnes du vrai modèle divergent après une vingtaine de tokens (« » contre "") tout en restant justes ; le petit modèle reste identique à la référence CPU sur le prompt court.
+
+## 2026-12-07 — L'API passe sur llmx
+
+**Quoi.** Comparaison de llama.cpp, `llmx` et Vega Missile sur les mêmes textes et la même MI50 (RESEARCH §12.2), puis mise en service de `llmx` (main `84a262c6`, int8 + MTP 2 brouillons, 4 séquences × 32K) à la place de `missile serve`, même adresse et mêmes clés (`docs/MI50-SETUP.md` §7). Vérifié : réponse juste, streaming, cache de conversation (2e tour 1,4 s au lieu de 3,3 s, 2 304 tokens sur 2 375 repris).
+
+**Pourquoi.** `llmx` est devant pour l'usage réel : génération 76-84 tok/s contre 59-64, MTP 108,6 contre 70,8, 4 requêtes 188 contre 128 tok/s, lecture du prompt ~3 fois plus rapide, et il réutilise le début des conversations (2 s contre 14 s au 2e tour d'Open WebUI).
+
+**Cheminement.**
+- Premier essai sur `llmx` d708f9b : refus de `ple_conv1d` en BF16 ; un patch d'une dizaine de lignes (BF16 → F32 au chargement) suffit, en `--load-mode mapped`. La version `84a262c6` lit le fichier sans patch et a servi pour la suite.
+- Le tableau présenté au réveil ne gardait que les lignes favorables (génération sans MTP sur prompt court) et omettait le MTP, la VRAM, le cache de préfixe et le batching ; corrigé dans RESEARCH §12.1 avec un bilan explicite.
+- Vega Missile reste un projet de recherche ; le sprint (cache de préfixe GPU, kernels du prefill, MoE et batching) se mesure désormais contre `llmx`, dans des fenêtres où le service est arrêté.
+
+**Bugs & fix.**
+- `flock /tmp/gpu.lock` en root échoue (`/tmp` protège les fichiers d'un autre utilisateur) : prendre le verrou avec `runuser -u armand`.
+- `llmx serve` avertit si son fichier de clés est lisible par d'autres : propriétaire `armand`, mode 600.

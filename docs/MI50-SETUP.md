@@ -56,3 +56,14 @@ Mesuré sur une MI50 (7 décembre 2026, voir `RESEARCH.md` §12) : 53 à 55 tok/
 
 - `--context` réserve le cache des 10 couches QSA et de l'indexeur (32K par défaut) : environ 0,4 Go par carte à 32K en TP 2.
 - La table n-gram reste en RAM hôte (mmap du GGUF) : **10,7 Gio** en IQ4_NL (ggml-org Q4_K_M), 21,8 Go en Q8_0 (mxxm-t). Le moteur la fait charger en arrière-plan au démarrage (`madvise`) ; pour qu'elle reste en cache, le conteneur doit avoir de la marge au-delà (18 Go pour le Q4_K_M). Avec 12 Go, elle était relue depuis le NVMe à chaque prompt (~390 Mo/s, un cœur à 90 %) et la carte attendait l'hôte les deux tiers du temps.
+
+## 7. Service en production : llmx (depuis le 7 décembre 2026)
+
+Sur la même MI50 et le même GGUF, `llmx` (mxxm-t, main `84a262c6`, int8 + MTP) est plus rapide que Vega Missile et que llama.cpp pour l'usage réel (comparaison dans `RESEARCH.md` §12.1) et réutilise le début des conversations. Il sert donc l'API à la place de `missile serve`, à la même adresse `http://192.168.1.32:8080/v1`.
+
+- Binaire : `~/baselines/llmx-main/build-rocm/llmx` dans le conteneur (compilé ROCm pour gfx906).
+- Service systemd `llmx` (activé au démarrage) : `llmx serve MODEL --device rocm:0 --dtype int8 --drafter MTP.gguf --draft-max 2 --ctx-size 32k --max-seqs 4 --host 0.0.0.0 --port 8080 --api-key-file /etc/llmx/keys.txt`.
+- Clés : `/etc/llmx/keys.txt`, une clé par ligne (les mêmes que `/etc/vega-missile/keys.txt`, sans les noms), propriétaire `armand`, mode 600 (`llmx` avertit si d'autres utilisateurs peuvent le lire).
+- Nom du modèle : `llmx` annonce le nom du fichier (`Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`) mais accepte n'importe quel `model` dans les requêtes (Hermes garde `qwen4-35b-a3b`). Dans Open WebUI, choisir ce nouveau modèle et lui remettre ses réglages (outils intégrés désactivés).
+- Vérifié à la mise en service : réponse juste, streaming, cache de conversation (2e tour : 2 304 des 2 375 tokens du prompt repris du cache, 1,4 s au lieu de 3,3 s).
+- `llmx serve` prend toute la mémoire libre de la carte pour son cache : pour mesurer Vega Missile, arrêter `llmx` (`systemctl stop llmx`), puis le relancer. Revenir à Vega Missile : `systemctl disable --now llmx && systemctl enable --now vega-missile`.
