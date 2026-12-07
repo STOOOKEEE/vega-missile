@@ -55,22 +55,35 @@ Validation de chaque correction :
   `hc_attn_down_inject` au lieu de séparés).
 - [x] `llmx` (d708f9b) : compilé, mais refuse ce GGUF (`ple_conv1d` en BF16, il le veut en F32) ; son Q4_K_M fait
   40,3 Gio, trop gros pour le disque et pour la carte.
-- [ ] Tableau final : Vega Missile contre `llama.cpp`, écart et cause probable (rapport de l'agent : `local://baselines.md`).
+- [x] Tableau final : Vega Missile contre `llama.cpp` dans `docs/RESEARCH.md` §12.1 (lecture 346 contre 1 066 tok/s ;
+  génération 74,6 contre 61,6 tok/s sur prompt court, 58,8 contre 58,0 à 4K de contexte).
 
-## 4. Améliorations suivantes (ordre selon le profil après corrections)
+## 4. Améliorations suivantes (ordre selon les profils après corrections)
 
-1. `vm_hc_up_mix` (17 % du prefill avant corrections) : fait, à mesurer. Un bloc par paquet de 8 tokens
-   (le prefill a 8 fois plus de blocs) et blocs de 1 024 fils (une passe sur les 128 lignes de portes au
-   lieu de 4, pour le décodage). Registres : 33 VGPR au lieu de 45, 2 SGPR déversés au lieu de 59,
-   occupation 6 vagues au lieu de 4. Tests `core_kernels` verts.
-2. Profils séparés prefill / décodage pour classer la suite (le profil d'avant mélangeait les deux).
-3. Matrices BF16 (0,35 Gio : `hc_ffn_down_inject`, `hc_ffn_up`, indexeur, `ssm_beta_alpha`) : en
-   prefill elles passent par le GEMV en paquets de 8 tokens ; piste : un GEMM F16, ou W8 au chargement
-   (à valider par le NLL de `missile score`).
-4. Attention en prefill : seul un kernel de décodage existe (2,25 ms par appel à 64 tokens) ; un kernel
-   qui partage la lecture des clés entre les tokens d'un pas (attention à la sélection QSA par token).
-5. Gain réel du batching continu (3 requêtes = 55 tok/s au total avant corrections).
-6. Comparer kernel par kernel avec le meilleur moteur de la section 3 et reprendre ses idées.
+Profils séparés (prompt de 4096 tokens / décodage de 256 tokens) : en prefill la carte travaille 95 % du temps
+(MoE 41 %, attention 21 %, GEMV des matrices BF16 13 %, GEMM 11 %) ; en décodage, `vm_gemv` 40 %,
+`vm_hc_up_mix` 16 %, MoE 15 %, `vm_gdn_step` 7 %, `vm_group_norm_quant` 6 %, `vm_topk_logits` 4 %.
+
+1. `vm_hc_up_mix` : gardé en version « un bloc par paquet de 8 tokens, blocs de 1 024 fils » (prefill
+   198 tok/s, décodage 53,4). Essais écartés, mesurés :
+   - en 3 kernels (`vm_hc_low` → GEMV/GEMM → `vm_hc_gate_mix`) : le GEMV traite mal des lignes de 256 colonnes
+     (17,6 µs par appel), 2 lancements de plus par mélange, et l'arrondi A8 de l'entrée a changé l'acceptation
+     MTP (96,7 → 82 tok/s). Patch gardé : `~/vm-patches/hc-3kernels-plus-norm.patch` (Mac).
+   - poids chargés par paquets de 8 : 38,6 µs par appel au lieu de 34 (plus de registres, moins de vagues).
+2. `vm_group_norm_quant` en blocs de 1 024 fils : 12,3 → 6,7 µs par appel au décodage (4 blocs seulement).
+3. `vm_gemv` : fait. Les projections `hc_*_down_inject` (260 lignes × 8 192 colonnes, 49 % du temps GEMV au
+   décodage) passent de 27 à 9 µs : lignes W8/F16/F32 ≥ 4 096 colonnes réparties sur les 4 waves d'un bloc,
+   chemin F16/F32 par 4 éléments. Décodage sur prompt court 63,2 → 75,5 tok/s.
+4. `vm_topk_logits` : fait, tri bitonique en LDS pour k > 4 (mêmes candidats, vérifié en échantillonnage).
+5. Attention en prefill : fait (agent `AttnPrefill`), `vm_attn_prefill` : 6,25 → 0,49 ms par appel.
+6. MoE groupé en prefill : fait (agent `MoeGrouped`), pas de plus de 8 tokens ; lecture 201,7 → 264 tok/s
+   avant l'attention. Sur les petits pas, à mesurer (dérive d'un test de `batch_emulated`).
+7. Matrices BF16 en prefill (GEMV par paquets de 8 tokens) : un GEMM F16, ou W8 au chargement (à valider
+   par le NLL de `missile score`).
+8. Gain réel du batching continu (4 requêtes : 24,4 tok/s au total, lecture des prompts comprise).
+9. MTP sur du vrai texte : ~2,1 tokens par tour seulement (2,78 sur le prompt synthétique de `bench`, qui
+   n'est pas représentatif) ; mesurer l'acceptation sur des textes réels avant d'optimiser le MTP.
+10. `vm_gdn_step` (7 % du décodage) : 32 blocs seulement (un par tête) ; répartir les colonnes d'une tête.
 
 ## 5. Plus tard (pas cette nuit)
 
@@ -80,5 +93,9 @@ Validation de chaque correction :
 
 ## 6. Remise en service
 
-- [ ] Docs (`CLAUDE.md`, `docs/DEVLOG.md`, `docs/RESEARCH.md` §12, `docs/MI50-SETUP.md`), commit, push.
-- [ ] Service `vega-missile` relancé avec le nouveau binaire et `--draft-vocab 32768`.
+- [x] Docs (`CLAUDE.md`, `docs/DEVLOG.md`, `docs/RESEARCH.md` §12.1, `docs/MI50-SETUP.md`, `docs/KERNELS.md`), scripts de
+  mesure (`scripts/mi50/`), commits `941043c` et `96d71a0` poussés.
+- [x] Service `vega-missile` relancé sur `96d71a0` (MTP k=2, **sans** `--draft-vocab` : sur du vrai texte il fait perdre,
+  1,98 contre 2,19 tokens par passe) ; chat testé par l'API (« La capitale de l'Italie est Rome. »).
+- [ ] Suites émulées sur le code complet : `qwen4_emulated` 7/7 avant l'attention ; `batch_emulated`, `qwen35_emulated`,
+  `qwen4_loop_emulated` et `qwen4_emulated` complet en cours.

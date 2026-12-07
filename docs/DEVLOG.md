@@ -246,3 +246,27 @@ Lecture du prompt 88,9 → 175 tok/s (168 avec MTP) ; décodage MTP k=2 71,9 →
 **Bugs & fix.**
 - Le petit modèle aléatoire s'écarte de la référence CPU dès le 3e token sur un prompt de 127 tokens, avec l'ancien binaire comme avec le nouveau (activations arrondies sur 8 bits, sorties presque à égalité) ; le prompt court reste identique, et les suites émulées comparent les logits avec tolérance. Hypothèse, non prouvée.
 - Une compilation de `llama.cpp` lancée en même temps dans le conteneur a divisé par deux une mesure de prefill de l'ancien binaire (42 contre 86 tok/s, MTP + vocabulaire réduit) : mesure écartée, les compilations passent désormais en `nice -n 19` et toute commande GPU par `flock /tmp/gpu.lock`.
+
+## 2026-12-07 — Kernels du décodage et MoE groupé en prefill
+
+**Quoi.** Après les corrections de l'audit, profils séparés lecture du prompt / décodage (`~/profile.sh`, `~/gemv_rows.py` dans le conteneur) puis, mesuré sur la MI50 (slot PCIe 3.0 x4) :
+- `vm_gemv` : lignes W8/F16/F32 d'au moins 4 096 colonnes réparties sur les 4 waves d'un bloc (somme en LDS), chemin F16/F32 par 4 éléments au lieu d'un. Les projections `hc_*_down_inject` (260 lignes × 8 192 colonnes, 121 appels par token, la moitié du temps GEMV au décodage) passent de 27 à 9 µs.
+- `vm_group_norm_quant` en blocs de 1 024 fils (4 blocs seulement au décodage) : 12,3 → 6,7 µs.
+- `vm_topk_logits` : tri bitonique en LDS pour k > 4 au lieu de k tours de réduction (mêmes candidats, vérifié en échantillonnage).
+- MoE groupé par expert (agent `MoeGrouped`) : `vm_moe_sort` → `vm_moe_group_gate_up` → `vm_moe_group_down` → `vm_moe_combine`, pour les pas de plus de 8 tokens.
+- Attention de prefill (agent `AttnPrefill`) : `vm_attn_prefill` pour les pas de plus de 8 tokens, mêmes arguments et mêmes partiels que `vm_attn_decode` (fusionnés par `vm_attn_merge`) ; un workgroup par (token, tête KV, part des clés), tuiles de 64 clés en LDS avec chargement de la suivante pendant le calcul. 6,25 → 0,49 ms par appel à 4 096 tokens de contexte.
+- Résultat du binaire final (tableau dans RESEARCH §12.1) : lecture d'un prompt de 4 096 tokens 198 → 346 tok/s ; génération sans MTP 63,2 → 74,6 tok/s sur un prompt court (llama.cpp : 61,6) et 53,4 → 58,8 à 4K de contexte (llama.cpp : 58,0) ; 4 requêtes 19,7 → 27,2 tok/s au total.
+
+**Pourquoi.** Au décodage, `vm_gemv` (40 %) et `vm_hc_up_mix` (16 %) dominaient ; en prefill, le MoE (41 %) puis l'attention (21 %). Le profil par taille de matrice a montré que le GEMV perdait son temps sur peu de lignes très longues (une wave par ligne : 260 waves pour toute la carte) et sur le chemin F16 (un élément de 2 octets par lane et par pas).
+
+**Cheminement.**
+- `vm_hc_up_mix` en 3 kernels (`vm_hc_low` → GEMV/GEMM → `vm_hc_gate_mix`) : écarté, le GEMV traite mal des lignes de 256 colonnes (17,6 µs) et les 2 lancements de plus coûtent ; patch gardé dans `~/vm-patches/` (Mac). Poids chargés par paquets de 8 dans le kernel fusionné : plus lent (38,6 contre 34 µs, plus de registres).
+- GEMV à 8 éléments par lane : 61 VGPR, 4 waves/SIMD ; à 4 éléments, 48 VGPR et 5 waves (36 et 7 avant) : gardé à 4.
+- MoE groupé limité aux pas de plus de 8 tokens (morceaux de prompt) : sur les petits pas (décodage, vérification), son ordre de sommation fait dériver le test `rollback_in_one_sequence_leaves_the_others` de `batch_emulated` (médiane 1,33e-3 pour une limite de 1e-3) ; le gain y reste à mesurer.
+- Le top-k par tri sert l'échantillonnage réel (Open WebUI, Hermes) : 0,65 ms par token avant.
+
+**Bugs & fix.**
+- Fausse piste coûteuse : avec `--draft-vocab 32768`, `bench` sur 4 096 tokens donnait 0 brouillon gardé sur 125 avec le nouveau GEMV (41/45 avant). Ce n'était pas un bug : le prompt de `bench` est une suite d'identifiants pseudo-aléatoires sur tout le vocabulaire, et sa suite en glouton bascule, au moindre changement d'arrondi, vers des tokens d'identifiant > 32 768 que le brouillon réduit ne peut pas proposer. Sur un vrai texte de ~4 000 tokens, ancien et nouveau binaire gardent 78/163 et 77/164 brouillons et écrivent le même résumé. Entre-temps, une comparaison à longueurs différentes (512 contre 4 096) avait fait accuser le partage des lignes W4 ; elles restent non partagées (pas de gain attendu, 2 048 lignes), commentaire corrigé. Leçon : mesurer l'acceptation MTP sur du texte naturel, à longueur égale.
+- clang 22 et 23 compilent mal `__builtin_bit_cast(half2, v[j])` sur un élément de vecteur (lisent `v[0]`) : `vm_attn_prefill` passe par un petit helper `attn_half2(int32_t)`.
+- Redémarrage brutal de `pve` à 05:44 pendant les mesures, carte au repos (16 W) : au démarrage suivant, « Previous system reset reason: an uncorrected error caused a data fabric sync flood event » et un Machine Check non corrigé du CPU (banque 5). Hypothèses non vérifiées : 4 barrettes de 8 Go en D.O.C.P 3200, ou le réglage « Power Supply Idle Control » des Ryzen ; voir `docs/MI50-SETUP.md`.
+- Avec les nouveaux ordres de sommation, les réponses gloutonnes du vrai modèle divergent après une vingtaine de tokens (« » contre "") tout en restant justes ; le petit modèle reste identique à la référence CPU sur le prompt court.

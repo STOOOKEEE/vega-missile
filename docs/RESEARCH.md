@@ -381,3 +381,21 @@ Une seule MI50 32 Go en PCIe 4.0 x16 (Ryzen 9 5900X, conteneur LXC, ROCm 7.2.4),
 - **La carte n'attend pas** : 100 % d'occupation, mémoire à 1000 MHz, cœur à 1800 MHz, 125 W (limite du BIOS de la carte : 178 W), jonction sous 40 °C avec le ventilateur forcé. Les 18 ms par token sont donc passés dans nos kernels, loin du plafond de bande passante (~4 ms pour ~3,3 Go lus par token). À profiler kernel par kernel (`rocprofv3 --kernel-trace --stats`).
 - **Lecture du prompt** : ~15 ms par token, presque autant qu'en génération, alors qu'un pas de 64 tokens devrait lire les poids une fois pour les 64. Piste principale : les experts du MoE encore traités token par token en prefill (MoE groupé par expert pas encore fait).
 - L'acceptation MTP (85/86) est gonflée par le prompt synthétique, très régulier ; sur du vrai texte, la référence CPU mesurait 2,2 à 2,7 tokens par passe (§5.1).
+
+### 12.1 Nuit du 7 décembre : corrections de l'audit et kernels
+
+Une MI50 dans le slot du bas (PCIe 3.0 x4 par le chipset B550), même modèle, 32K de contexte. Base : binaire `7d548a4` dans ce slot. Détail des étapes dans `docs/DEVLOG.md` et `docs/PLAN.md`.
+
+| | Base | Après | llama.cpp (e339c7d, même carte) |
+|---|---|---|---|
+| Lecture d'un prompt de 4 096 tokens (`bench`) | 88,9 tok/s | **346 tok/s** | 1 066 |
+| Génération sans MTP, prompt court | 63,2 (après les corrections de l'audit) | **74,6 tok/s** | 61,6 |
+| Génération sans MTP, 4K de contexte | 49,3 | **58,8 tok/s** | 58,0 |
+| 4 requêtes à la fois (prompts de 512 compris) | 10,0 | **27,2 tok/s** au total | — |
+| Texte réel (~5 100 tokens) + 160 générés, MTP k=2 | — | 18,1 s (lecture 15,5 s, génération 61,9 tok/s) | — |
+
+- **Ce qui a compté** (profils `rocprofv3` par kernel) : table PLE lue sur plusieurs cœurs (l'hôte ne freine plus), tête de sortie sautée hors fin de prompt, observation MTP groupée, `vm_gemv` (lignes longues partagées entre les waves d'un bloc, F16 vectorisé), MoE groupé par expert et attention de prefill (`vm_attn_prefill`), `vm_group_norm_quant` et `vm_topk_logits`.
+- **Prefill restant** : la carte travaille 95 % du temps ; MoE groupé 29 %, GEMV des matrices BF16 par paquets de 8 tokens 21 %, GEMM 21 %, `vm_hc_up_mix` 12 %, `vm_gdn_step` 9 %. llama.cpp lit encore 3 fois plus vite.
+- **MTP sur du vrai texte** : 2,0 à 2,2 tokens par passe. Les 2,78 de `bench` viennent de son prompt synthétique (identifiants pseudo-aléatoires sur tout le vocabulaire), non représentatif ; sur 4 096 tokens de ce prompt, la moindre différence d'arrondi fait partir la suite vers des tokens rares et l'acceptation avec `--draft-vocab` tombe à 0. Gain en génération : +23 % à 5K de contexte, nul sur une réponse courte (l'observation du prompt coûte ~5 % de lecture). `--draft-vocab 32768` fait perdre sur du vrai texte (1,98 contre 2,19 tokens par passe ; 68,7 contre 72,7 tok/s) : le service garde le MTP k=2 sans vocabulaire réduit.
+- **Autres moteurs** : rocBLAS de ROCm 7.2.4 n'a plus de kernels gfx906 (ceux de ROCm 6.3.3 copiés pour llama.cpp). Le fork MI50 de llama.cpp et llmx n'acceptent pas ce GGUF (tenseurs HC fusionnés, `ple_conv1d` en BF16).
+- **Températures** : jonction au plus 76 °C, HBM 53 °C, ventilateur à moins de 55 %, aucun arrêt du gardien.
